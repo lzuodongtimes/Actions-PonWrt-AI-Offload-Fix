@@ -24,22 +24,3 @@ cat /sys/kernel/debug/ppe/bind：出现 BND 行说明流已绑进 PPE
 测速同时 grep -c OFFLOAD /proc/net/nf_conntrack 不持续增长，说明流量确实走硬件而不是软件快路径
 全程不应断网；吞吐应不低于主线版本
 安全网：fw4 在生成配置前会用 nft -c 实试一次硬件流表，驱动不接受时会打印 "Hardware flow offloading unavailable, falling back to software offloading" 并自动清掉该开关，退回软件卸载。
-与其它仓库的区别
-
-删 980（GRO）
-676 封装回压
-flow_offloading_hw
-ponwrt-all（主线）
-是
-否
-否
-本仓库
-是
-是
-是
-ponwrt-all-stock
-否
-否
-否
-
-验证通过后，本仓库的这两处改动应并入主线，随后本仓库即可归档。
