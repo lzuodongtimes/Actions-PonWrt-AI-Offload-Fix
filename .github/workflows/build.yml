@@ -203,18 +203,24 @@ jobs:
         run: |
           cd /tmp/pw
           # 这五个补丁原来是以 base64 内嵌在上一个版本的 workflow 里的。
-          # 直接重抄一遍有抄错的风险，所以这里按固定提交把原文取回来、解出补丁文件，
-          # 内容与那次编译时逐字节一致。
+          # 直接重抄一遍有抄错的风险，所以按固定提交把原文取回来、解出补丁文件，
+          # 解出来的字节与那次编译时完全一致。
           python3 - <<'PY'
-          import base64, re, urllib.request, os
+          import base64, urllib.request, os
 
           URL = ("https://raw.githubusercontent.com/lzuodongtimes/Actions-PonWrt-AI-Offload-Fix/"
                  "9bfee2e48a4738dcc52fcd089be1da8cf91d2b12/.github/workflows/build.yml")
           txt = urllib.request.urlopen(URL, timeout=60).read().decode("utf-8")
 
-          pattern = re.compile(r'echo "([A-Za-z0-9+/=]+)"\\s*\\| base64 -d > ([^\\s]+)')
           written = 0
-          for b64, path in pattern.findall(txt):
+          for line in txt.splitlines():
+              if "| base64 -d >" not in line:
+                  continue
+              left, path = line.split("| base64 -d >", 1)
+              path = path.strip()
+              if not path.startswith("target/linux/"):
+                  continue
+              b64 = left.split('"')[1]
               data = base64.b64decode(b64)
               assert len(data) > 500, path
               d = os.path.dirname(path)
