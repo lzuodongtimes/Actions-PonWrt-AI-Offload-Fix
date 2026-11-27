@@ -2,6 +2,10 @@ name: Build PonWrt for All Supported Hardware (flow-offload fix)
 
 on:
   workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
   schedule:
     - cron: '0 */6 * * *'
 
@@ -33,6 +37,7 @@ jobs:
             | grep -oE 'upstream_sha:[[:space:]]*[0-9a-f]{40}' | head -n1 | awk '{print $2}' || true)
           echo "Last built upstream SHA: ${LAST_SHA:-none}"
 
+          # 手动触发、push 触发和上游有更新时才编；定时任务只在有变化时编
           if [ "${{ github.event_name }}" != "schedule" ] || [ -z "$LAST_SHA" ] || [ "$UPSTREAM_SHA" != "$LAST_SHA" ]; then
             SHOULD_BUILD="true"
           else
@@ -98,7 +103,25 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
+          # runner 镜像里预置了 packages.microsoft.com / azure-cli 源，
+          # 这些源在部分出口 IP 上返回 403 且没有签名，会让整个 apt-get update 以 100 退出。
+          # 固件编译完全用不到 .NET / Azure，先把这些源摘掉再更新。
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
+            \( -name '*microsoft*' -o -name '*azure*' -o -name '*prod*' -o -name '*dotnet*' \) \
+            -print -delete 2>/dev/null || true
+          sudo find /etc/apt/trusted.gpg.d -maxdepth 1 -type f -name '*microsoft*' -print -delete 2>/dev/null || true
+
+          if ! sudo apt-get update -o Acquire::Retries=3; then
+            echo "::warning::apt-get update 失败，改为只用 Ubuntu 官方源重试"
+            ls -l /etc/apt/sources.list.d/ || true
+            sudo apt-get update -o Acquire::Retries=3 \
+              -o Dir::Etc::sourceparts="-" \
+              -o Dir::Etc::sourcelist="/etc/apt/sources.list.d/ubuntu.sources" \
+              || sudo apt-get update -o Acquire::Retries=3 \
+                   -o Dir::Etc::sourceparts="-" \
+                   -o Dir::Etc::sourcelist="/etc/apt/sources.list"
+          fi
+
           sudo apt-get install -y build-essential bzip2 ccache clang cmake cpio curl \
             device-tree-compiler flex g++ gawk gcc-multilib g++-multilib gettext git \
             libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget jq
@@ -176,17 +199,67 @@ jobs:
             echo "::error::md ARTIFACTS 注入后未生效"; exit 1;
           }
 
-      - name: Fix fast-path encapsulation and turn hardware offload back on
+      - name: Write offload patches from the pinned workflow revision
         run: |
           cd /tmp/pw
+          # 这五个补丁原来是以 base64 内嵌在上一个版本的 workflow 里的。
+          # 直接重抄一遍有抄错的风险，所以这里按固定提交把原文取回来、解出补丁文件，
+          # 内容与那次编译时逐字节一致。
+          python3 - <<'PY'
+          import base64, re, urllib.request, os
 
-          # ---- 出口重新压回 PPPoE / VLAN 壳 ----
+          URL = ("https://raw.githubusercontent.com/lzuodongtimes/Actions-PonWrt-AI-Offload-Fix/"
+                 "9bfee2e48a4738dcc52fcd089be1da8cf91d2b12/.github/workflows/build.yml")
+          txt = urllib.request.urlopen(URL, timeout=60).read().decode("utf-8")
+
+          pattern = re.compile(r'echo "([A-Za-z0-9+/=]+)"\\s*\\| base64 -d > ([^\\s]+)')
+          written = 0
+          for b64, path in pattern.findall(txt):
+              data = base64.b64decode(b64)
+              assert len(data) > 500, path
+              d = os.path.dirname(path)
+              if d:
+                  os.makedirs(d, exist_ok=True)
+              with open(path, "wb") as f:
+                  f.write(data)
+              written += 1
+              print("wrote %-70s %6d bytes" % (path, len(data)))
+          assert written >= 5, "补丁数量不对：%d" % written
+          PY
+
+          for f in target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch \
+                   target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch \
+                   target/linux/airoha/patches-6.18/943-net-airoha-napi-complete-done.patch \
+                   target/linux/airoha/patches-6.18/944-net-airoha-bridge-ingress-vlan.patch \
+                   target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch; do
+            test -s "$f" || { echo "::error::补丁缺失或为空：$f"; exit 1; }
+          done
+
+          check() {
+            f="$1"; shift
+            for k in "$@"; do
+              grep -qF "$k" "$f" || { echo "::error::$f 缺少 $k"; exit 1; }
+            done
+            echo "OK: $(basename "$f") ($# 个关键字)"
+          }
+          check target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch \
+                "nf_flow_encap_push" "PPPoE" "VLAN_HLEN"
+          check target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch \
+                "FLOW_DISSECTOR_KEY_META" "data.etype = ntohs" "type == PPE_PKT_TYPE_BRIDGE && !l2->etype"
+          check target/linux/airoha/patches-6.18/943-net-airoha-napi-complete-done.patch \
+                "napi_complete_done(napi, done)"
+          check target/linux/airoha/patches-6.18/944-net-airoha-bridge-ingress-vlan.patch \
+                "bridge_tag_ingress" "FLOW_DISSECTOR_KEY_VLAN" "be16_to_cpu" "ingress_vlan" "bridge_ingress_etype" "linux/module.h"
+          check target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch \
+                "nft_bridge_offload" "nft_bridge_debug" "nft_bridge_vlan_swap" "FLOW_ACT_MANGLE_HDR_TYPE_ETH" "flow_action_for_each" "airoha_ppe_flow_dump" "ingress_vlan"
+
+      - name: Turn hardware offload back on in fw4 defaults
+        run: |
+          cd /tmp/pw
+          # ---- 出口重新压回 PPPoE / VLAN 壳（补丁见上一步的 676）----
           # 桥的 flow offload 命中后，出口只按内层协议造以太头，PPPoE 会话（SID 非 0）
           # 和 3130 标签被丢掉，发出去的是裸 IP，对端不回包 —— 断网就是这么来的。
-          echo "RnJvbTogUG9uV3J0IGJ1aWxkIGhlbHBlciA8YnVpbGRAbG9jYWw+ClN1YmplY3Q6IFtQQVRDSF0gbmV0ZmlsdGVyOiBuZl9mbG93X3RhYmxlOiBwdXNoIGJhY2sgVkxBTi9QUFBvRSBoZWFkZXJzIG9uIHRoZSBmYXN0IHBhdGgKClRoZSBicmlkZ2UgZmFzdCBwYXRoIHN0cmlwcyB0aGUgTDIgZW5jYXBzdWxhdGlvbiBpbiBuZl9mbG93X2VuY2FwX3BvcCgpLCBidXQKbmZfZmxvd19xdWV1ZV94bWl0KCkgb25seSByZWJ1aWxkcyB0aGUgRXRoZXJuZXQgaGVhZGVyIGZyb20gc2tiLT5wcm90b2NvbC4KRm9yIGEgUFBQb0Ugc2Vzc2lvbiAoU0lEICE9IDApIG9yIGEgVkxBTiB0YWdnZWQgcG9ydCB0aGlzIHJlc3VsdHMgaW4gYmFyZQpJUC9JUHY2IGZyYW1lcyBsZWF2aW5nIHRoZSBkZXZpY2U6IHRoZSBwZWVyIG5ldmVyIGFuc3dlcnMsIGNvbm50cmFjayBrZWVwcwp0aGUgZmxvdyBpbiB0aGUgZmFzdCBwYXRoIGFuZCB0aGUgY291bnRlciBmcmVlemVzLgoKUmUtcHVzaCB0aGUgZW5jYXBzdWxhdGlvbiByZWNvcmRlZCBpbiB0dXBsZWhhc2hbIWRpcl0udHVwbGUuZW5jYXBbXSAob3V0bW9zdApsYXN0KSByaWdodCBiZWZvcmUgZGV2X2hhcmRfaGVhZGVyKCksIGhvbm91cmluZyBpbl92bGFuX2luZ3Jlc3MgYml0cyB0aGF0IHRoZQpoYXJkd2FyZSBhbHJlYWR5IGluc2VydGVkLgotLS0KLS0tIGEvbmV0L25ldGZpbHRlci9uZl9mbG93X3RhYmxlX2lwLmMKKysrIGIvbmV0L25ldGZpbHRlci9uZl9mbG93X3RhYmxlX2lwLmMKQEAgLTE4LDYgKzE4LDggQEAKIC8qIEZvciBsYXllciA0IGNoZWNrc3VtIGZpZWxkIG9mZnNldC4gKi8KICNpbmNsdWRlIDxsaW51eC90Y3AuaD4KICNpbmNsdWRlIDxsaW51eC91ZHAuaD4KKyNpbmNsdWRlIDxsaW51eC9pZl9wcHBveC5oPgorI2luY2x1ZGUgPGxpbnV4L3BwcF9kZWZzLmg+CiAKIHN0YXRpYyBpbnQgbmZfZmxvd19zdGF0ZV9jaGVjayhzdHJ1Y3QgZmxvd19vZmZsb2FkICpmbG93LCBpbnQgcHJvdG8sCiAJCQkgICAgICAgc3RydWN0IHNrX2J1ZmYgKnNrYiwgdW5zaWduZWQgaW50IHRob2ZmKQpAQCAtMzQwLDEyICszNDIsNjYgQEAKIAlzdHJ1Y3QgbmV0X2RldmljZQkqb3V0ZGV2OwogfTsKIAorLyog5oqK5YWl5Y+j5L6n6K6w5b2V55qEIEwyIOWwgeijhe+8iFZMQU4gLyBQUFBvRe+8ieWcqOWHuuWPo+mHjeaWsOWOi+WbnuWOu+OAggorICog5b+r6YCf6Lev5b6E5Lya5ZyoIG5mX2Zsb3dfZW5jYXBfcG9wKCkg6YeM5oqK5aOz5Yml5o6J77yM5Ye65Y+j6Iul5Y+q5oyJ5YaF5bGC5Y2P6K6u6YCg5Lul5aSq5aS077yMCisgKiDlj5Hlh7rljrvnmoTlsLHmmK/oo7ggSVDjgILov5nph4zmjIkgIWRpciDnmoQgZW5jYXDvvIg9IOacrOaWueWQkeWHuuWPo+aJgOmcgOeahOWjs++8iemAhuW6j+WOi+WbnuOAgiAqLworc3RhdGljIGludCBuZl9mbG93X2VuY2FwX3B1c2goc3RydWN0IHNrX2J1ZmYgKnNrYiwKKwkJCSAgICAgIGNvbnN0IHN0cnVjdCBmbG93X29mZmxvYWRfdHVwbGUgKnR1cGxlKQoreworCXN0cnVjdCB2bGFuX2hkciAqdmg7CisJc3RydWN0IHBwcG9lX2hkciAqcGg7CisJX19iZTE2IHByb3RvOworCWludCBpOworCisJZm9yIChpID0gKGludCl0dXBsZS0+ZW5jYXBfbnVtIC0gMTsgaSA+PSAwOyBpLS0pIHsKKwkJaWYgKHR1cGxlLT5pbl92bGFuX2luZ3Jlc3MgJiBCSVQoaSkpCisJCQljb250aW51ZTsKKworCQlzd2l0Y2ggKHR1cGxlLT5lbmNhcFtpXS5wcm90bykgeworCQljYXNlIGh0b25zKEVUSF9QXzgwMjFRKToKKwkJY2FzZSBodG9ucyhFVEhfUF84MDIxQUQpOgorCQkJaWYgKHNrYl9jb3dfaGVhZChza2IsIFZMQU5fSExFTikpCisJCQkJcmV0dXJuIC0xOworCQkJcHJvdG8gPSBza2ItPnByb3RvY29sOworCQkJc2tiX3B1c2goc2tiLCBWTEFOX0hMRU4pOworCQkJdmggPSAoc3RydWN0IHZsYW5faGRyICopc2tiLT5kYXRhOworCQkJdmgtPmhfdmxhbl9UQ0kgPSBodG9ucyh0dXBsZS0+ZW5jYXBbaV0uaWQpOworCQkJdmgtPmhfdmxhbl9lbmNhcHN1bGF0ZWRfcHJvdG8gPSBwcm90bzsKKwkJCXNrYi0+cHJvdG9jb2wgPSB0dXBsZS0+ZW5jYXBbaV0ucHJvdG87CisJCQlicmVhazsKKwkJY2FzZSBodG9ucyhFVEhfUF9QUFBfU0VTKToKKwkJCWlmIChza2JfY293X2hlYWQoc2tiLCBQUFBPRV9TRVNfSExFTikpCisJCQkJcmV0dXJuIC0xOworCQkJcGggPSAoc3RydWN0IHBwcG9lX2hkciAqKXNrYl9wdXNoKHNrYiwgUFBQT0VfU0VTX0hMRU4pOworCQkJcGgtPnZlciA9IDE7CisJCQlwaC0+dHlwZSA9IDE7CisJCQlwaC0+Y29kZSA9IDA7CisJCQlwaC0+c2lkID0gaHRvbnModHVwbGUtPmVuY2FwW2ldLmlkKTsKKwkJCXBoLT5sZW5ndGggPSBodG9ucyhza2ItPmxlbiAtIDYpOworCQkJaWYgKHNrYi0+cHJvdG9jb2wgPT0gaHRvbnMoRVRIX1BfSVBWNikpCisJCQkJKihfX2JlMTYgKikocGggKyAxKSA9IGh0b25zKFBQUF9JUFY2KTsKKwkJCWVsc2UKKwkJCQkqKF9fYmUxNiAqKShwaCArIDEpID0gaHRvbnMoUFBQX0lQKTsKKwkJCXNrYi0+cHJvdG9jb2wgPSBodG9ucyhFVEhfUF9QUFBfU0VTKTsKKwkJCWJyZWFrOworCQlkZWZhdWx0OgorCQkJcmV0dXJuIC0xOworCQl9CisJfQorCisJcmV0dXJuIDA7Cit9CisKIHN0YXRpYyB1bnNpZ25lZCBpbnQgbmZfZmxvd19xdWV1ZV94bWl0KHN0cnVjdCBuZXQgKm5ldCwgc3RydWN0IHNrX2J1ZmYgKnNrYiwKLQkJCQkgICAgICAgc3RydWN0IG5mX2Zsb3dfeG1pdCAqeG1pdCkKKwkJCQkgICAgICAgc3RydWN0IG5mX2Zsb3dfeG1pdCAqeG1pdCwKKwkJCQkgICAgICAgY29uc3Qgc3RydWN0IGZsb3dfb2ZmbG9hZF90dXBsZSAqZW5jYXApCiB7CiAJc3RydWN0IG5ldF9kZXZpY2UgKmRldiA9IHhtaXQtPm91dGRldjsKIAl1bnNpZ25lZCBpbnQgaGhfbGVuID0gTExfUkVTRVJWRURfU1BBQ0UoZGV2KTsKIAorCWlmICh1bmxpa2VseShuZl9mbG93X2VuY2FwX3B1c2goc2tiLCBlbmNhcCkgPCAwKSkKKwkJcmV0dXJuIE5GX0RST1A7CisKIAlpZiAodW5saWtlbHkoc2tiX2hlYWRyb29tKHNrYikgPCBoaF9sZW4gJiYgZGV2LT5oZWFkZXJfb3BzKSkgewogCQlza2IgPSBza2JfZXhwYW5kX2hlYWQoc2tiLCBoaF9sZW4pOwogCQlpZiAoIXNrYikKQEAgLTQ5MSw3ICs1NDcsOCBAQAogCQlyZXR1cm4gTkZfRFJPUDsKIAl9CiAKLQlyZXR1cm4gbmZfZmxvd19xdWV1ZV94bWl0KHN0YXRlLT5uZXQsIHNrYiwgJnhtaXQpOworCXJldHVybiBuZl9mbG93X3F1ZXVlX3htaXQoc3RhdGUtPm5ldCwgc2tiLCAmeG1pdCwKKwkJCQkJICZmbG93LT50dXBsZWhhc2hbIWRpcl0udHVwbGUpOwogfQogRVhQT1JUX1NZTUJPTF9HUEwobmZfZmxvd19vZmZsb2FkX2lwX2hvb2spOwogCkBAIC03OTYsNiArODUzLDcgQEAKIAkJcmV0dXJuIE5GX0RST1A7CiAJfQogCi0JcmV0dXJuIG5mX2Zsb3dfcXVldWVfeG1pdChzdGF0ZS0+bmV0LCBza2IsICZ4bWl0KTsKKwlyZXR1cm4gbmZfZmxvd19xdWV1ZV94bWl0KHN0YXRlLT5uZXQsIHNrYiwgJnhtaXQsCisJCQkJCSAmZmxvdy0+dHVwbGVoYXNoWyFkaXJdLnR1cGxlKTsKIH0KIEVYUE9SVF9TWU1CT0xfR1BMKG5mX2Zsb3dfb2ZmbG9hZF9pcHY2X2hvb2spOwo=" | base64 -d > target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch
-          test -s target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch || { echo "::error::676 补丁写入失败"; exit 1; }
-          head -3 target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch
-
+          #
           # ---- 硬件卸载（PPE）默认开 ----
           # fw4 只有看到 defaults 里的 flow_offloading_hw 才会给 bridge 表打 flags offload，
           # 否则 NPU 完全不参与。驱动不接受时会自己退回软件卸载，不会断网。
@@ -196,112 +269,6 @@ jobs:
           sed -i '/^[[:space:]]*option flow_offloading[[:space:]]/r /tmp/hw.uci' "$FWCFG"
           rm -f /tmp/hw.uci
           grep -n "flow_offloading" "$FWCFG"
-
-      - name: Allow L2 bridge offload for manually installed tc rules
-        run: |
-          cd /tmp/pw
-          # ---- 让 airoha PPE 接受手工 tc 下发的二层桥接表项 ----
-          # 实测：驱动在本机只接受 nft 流表那条路下发的规则——它硬性要求
-          # FLOW_DISSECTOR_KEY_META，而 tc-flower 只在 mask 带 meta 时才填这个键，
-          # tc 命令行无法指定，于是桥接表项一律 -EOPNOTSUPP（tc 里显示 not_in_hw），
-          # PPE 从来没收到过一条桥接请求（npu_attached 能变 1，但 ppe/bind 恒空）。
-          # 另外桥接表项的 l2->etype 只在 PPPoE push / DSA 端口时赋值，纯二层规则恒为 0。
-          # 本补丁只改三处：去掉 META 硬性检查；从 BASIC 取 n_proto；桥接表项 etype
-          # 为空时用它填充。不碰 nft / 现有流表路径，也不改任何用户态配置。
-          echo "LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9ldGguaAorKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX2V0aC5oCkBAIC01NDIsNiArNTQyLDcgQEAKIAkJdTE2IHNpZDsKIAkJdTggbnVtOwogCX0gcHBwb2U7CisJdTE2IGV0eXBlOwogfTsKIAogZW51bSBhaXJvaGFfZmxvd19lbnRyeV90eXBlIHsKLS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC01ODMsNiArNTgzLDkgQEAKIAkJbDItPmV0eXBlID0gRVRIX1BfUFBQX1NFUzsKIAl9CiAKKwlpZiAodHlwZSA9PSBQUEVfUEtUX1RZUEVfQlJJREdFICYmICFsMi0+ZXR5cGUgJiYgZGF0YS0+ZXR5cGUpCisJCWwyLT5ldHlwZSA9IGRhdGEtPmV0eXBlOworCiAJcmV0dXJuIDA7CiB9CiAKQEAgLTEyNjksOSArMTI3Miw2IEBACiAJCQkgICAgICBhaXJvaGFfZmxvd190YWJsZV9wYXJhbXMpKQogCQlyZXR1cm4gLUVFWElTVDsKIAotCWlmICghZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfTUVUQSkpCi0JCXJldHVybiAtRU9QTk9UU1VQUDsKLQogCWlmIChmbG93X3J1bGVfbWF0Y2hfa2V5KHJ1bGUsIEZMT1dfRElTU0VDVE9SX0tFWV9DT05UUk9MKSkgewogCQlzdHJ1Y3QgZmxvd19tYXRjaF9jb250cm9sIG1hdGNoOwogCkBAIC0xMjg5LDggKzEyODksNyBAQAogCiAJCWZsb3dfcnVsZV9tYXRjaF9iYXNpYyhydWxlLCAmbWF0Y2gpOwogCQlsNHByb3RvID0gbWF0Y2gua2V5LT5pcF9wcm90bzsKLQl9IGVsc2UgewotCQlyZXR1cm4gLUVPUE5PVFNVUFA7CisJCWRhdGEuZXR5cGUgPSBudG9ocyhtYXRjaC5rZXktPm5fcHJvdG8pOwogCX0KIAogCWlmIChmbG93X3J1bGVfbWF0Y2hfa2V5KHJ1bGUsIEZMT1dfRElTU0VDVE9SX0tFWV9JUCkpIHsK" | base64 -d > target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch
-          test -s target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch || { echo "::error::942 补丁写入失败"; exit 1; }
-          head -2 target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch
-          # 补丁落地自检：确认补丁文件里三处改动都在
-          for k in "FLOW_DISSECTOR_KEY_META" "data.etype = ntohs" "type == PPE_PKT_TYPE_BRIDGE && !l2->etype"; do
-            grep -qF "$k" target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch \
-              && echo "OK: $k" || { echo "::error::942 补丁缺少 $k"; exit 1; }
-          done
-
-      - name: Enable NAPI deferral so RX interrupts can be batched
-        run: |
-          cd /tmp/pw
-          # ---- 让网卡中断支持批量合并 ----
-          # 实测本机 8 秒内 pon0 收包 28955 个、中断触发 29286 次：一个包一次中断，
-          # 没有任何合并。根因是驱动 RX/TX 轮询用的是 napi_complete()，这个函数不读
-          # gro_flush_timeout / napi_defer_hard_irqs，所以系统层面怎么调参都无效。
-          # 只有 napi_complete_done() 才会按时间窗把中断推迟、让 GRO 攒够再上交。
-          # 本补丁只把两处 napi_complete(napi) 换成 napi_complete_done(napi, done)，
-          # 不改收包逻辑、不改队列、不加锁，属于上游标准写法。
-          echo "LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9ldGguYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX2V0aC5jCkBAIC0xMTQ4LDcgKzExNDgsNyBAQAogCQlkb25lICs9IGN1cjsKIAl9IHdoaWxlIChjdXIgJiYgZG9uZSA8IGJ1ZGdldCk7CiAKLQlpZiAoZG9uZSA8IGJ1ZGdldCAmJiBuYXBpX2NvbXBsZXRlKG5hcGkpKSB7CisJaWYgKGRvbmUgPCBidWRnZXQgJiYgbmFwaV9jb21wbGV0ZV9kb25lKG5hcGksIGRvbmUpKSB7CiAJCXN0cnVjdCBhaXJvaGFfcWRtYSAqcWRtYSA9IHEtPnFkbWE7CiAJCWludCBpLCBxaWQgPSBxIC0gJnFkbWEtPnFfcnhbMF07CiAJCWludCBpbnRyX3JlZyA9IHFpZCA8IFJYX0RPTkVfSElHSF9PRkZTRVQgPyBRRE1BX0lOVF9SRUdfSURYMQpAQCAtMTQ4Myw3ICsxNDgzLDcgQEAKIAkJCQlJUlFfQ0xFQVJfTEVOX01BU0ssIChkb25lICYgMHg3ZikpOwogCX0KIAotCWlmIChkb25lIDwgYnVkZ2V0ICYmIG5hcGlfY29tcGxldGUobmFwaSkpCisJaWYgKGRvbmUgPCBidWRnZXQgJiYgbmFwaV9jb21wbGV0ZV9kb25lKG5hcGksIGRvbmUpKQogCQlhaXJvaGFfcWRtYV9pcnFfZW5hYmxlKCZxZG1hLT5pcnFfYmFua3NbMF0sIFFETUFfSU5UX1JFR19JRFgwLAogCQkJCSAgICAgICBUWF9ET05FX0lOVF9NQVNLKGlkKSk7CiAK" | base64 -d > target/linux/airoha/patches-6.18/943-net-airoha-napi-complete-done.patch
-          test -s target/linux/airoha/patches-6.18/943-net-airoha-napi-complete-done.patch || { echo "::error::943 补丁写入失败"; exit 1; }
-          grep -qF "napi_complete_done(napi, done)" target/linux/airoha/patches-6.18/943-net-airoha-napi-complete-done.patch \
-            && echo "OK: 943 内容正确" || { echo "::error::943 补丁内容不对"; exit 1; }
-
-      - name: Teach L2 bridge offload to match the ingress VLAN tag
-        run: |
-          cd /tmp/pw
-          # ---- 桥接表项补上"入方向带 VLAN"这层语义 ----
-          # 942 已经能让桥接表项创建出来（in_hw），但实测下发带 vlan_id 的规则后，
-          # ppe/entries 里是 etype=0000 vlan=0,0：VLAN 和 PPPoE 类型一个都没进表项，
-          # 所以硬件只能拿 MAC 去匹配一条"无标签"的流，永远不命中。
-          #
-          # 本补丁补两件事：
-          #   1) 解析 tc flower 的 VLAN 键，把 vid 写进表项 VLAN 层字段
-          #      （BIND_VLAN_LAYER / VPM / vlan1）。注意 vlan_id 是 __be16，
-          #      必须 be16_to_cpu 转主机序，否则编码进去是字节反转的 3130。
-          #   2) protocol 802.1q 的规则不产生 BASIC 键，942 那条"取 n_proto 当
-          #      etype"不会触发，所以额外加一个可强制 etype 的参数。
-          #
-          # 两个都是模块参数，运行时可切，一次刷机可以验多种组合：
-          #   bridge_tag_ingress   1=把入方向标签当表项 VLAN 层（默认 1），0=不动
-          #   bridge_ingress_etype 桥接表项强制 etype（十进制），0=关；PPPoE 会话是 34916(0x8864)
-          # 切完必须删掉并重建 tc 规则（表项是下发时编码的）。
-          #
-          # 测试规则（vlan_ethtype 只认十六进制，0x8864 就是 pppoe_ses）：
-          #   tc qdisc add dev pon0 clsact
-          #   tc filter add dev pon0 ingress protocol 802.1q flower vlan_id 3130 \
-          #     vlan_ethtype 0x8864 dst_mac f4:2d:06:65:26:97 \
-          #     src_mac c4:47:3f:2a:4b:cf action mirred egress redirect dev lan1
-          echo "LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9ldGguaAorKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX2V0aC5oCkBAIC01NDMsNiArNTQzLDcgQEAKIAkJdTggbnVtOwogCX0gcHBwb2U7CiAJdTE2IGV0eXBlOworCXUxNiBpbmdyZXNzX3ZsYW47CiB9OwogCiBlbnVtIGFpcm9oYV9mbG93X2VudHJ5X3R5cGUgewotLS0gYS9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCisrKyBiL2RyaXZlcnMvbmV0L2V0aGVybmV0L2Fpcm9oYS9haXJvaGFfcHBlLmMKQEAgLTcsNiArNyw3IEBACiAjaW5jbHVkZSA8bGludXgvYWlyb2hhLWV0aC5oPgogI2luY2x1ZGUgPGxpbnV4L2lwLmg+CiAjaW5jbHVkZSA8bGludXgvaXB2Ni5oPgorI2luY2x1ZGUgPGxpbnV4L21vZHVsZS5oPgogI2luY2x1ZGUgPGxpbnV4L29mX3BsYXRmb3JtLmg+CiAjaW5jbHVkZSA8bGludXgvcGxhdGZvcm1fZGV2aWNlLmg+CiAjaW5jbHVkZSA8bGludXgvcmhhc2h0YWJsZS5oPgpAQCAtMTcsNiArMTgsMTUgQEAKICNpbmNsdWRlICJhaXJvaGFfcmVncy5oIgogI2luY2x1ZGUgImFpcm9oYV9ldGguaCIKIAorc3RhdGljIGludCBicmlkZ2VfdGFnX2luZ3Jlc3MgPSAxOworbW9kdWxlX3BhcmFtKGJyaWRnZV90YWdfaW5ncmVzcywgaW50LCAwNjQ0KTsKK01PRFVMRV9QQVJNX0RFU0MoYnJpZGdlX3RhZ19pbmdyZXNzLAorCQkgIk1hdGNoIGFuZCBwb3AgdGhlIGluZ3Jlc3MgVkxBTiB0YWcgZm9yIEwyIGJyaWRnZSBlbnRyaWVzIik7CitzdGF0aWMgaW50IGJyaWRnZV9pbmdyZXNzX2V0eXBlID0gMzQ5MTY7IC8qIEVUSF9QX1BQUF9TRVMgKi8KK21vZHVsZV9wYXJhbShicmlkZ2VfaW5ncmVzc19ldHlwZSwgaW50LCAwNjQ0KTsKK01PRFVMRV9QQVJNX0RFU0MoYnJpZGdlX2luZ3Jlc3NfZXR5cGUsCisJCSAiRm9yY2UgdGhlIGlubmVyIGV0aGVydHlwZSBmb3IgTDIgYnJpZGdlIGVudHJpZXMgKDAgPSBvZmYpIik7CisKIC8qIFNlcmlhbGl6ZSBhaXJvaGFfZ2RtX2RldiBmbGFncywgUURNQSBwb2ludGVyIGFuZCBQUEUgQ1BVIHBvcnQKICAqIGNvbmZpZ3VyYXRpb24uCiAgKi8KQEAgLTQzMyw2ICs0NDMsMTUgQEAKIAltZW1zZXQoaHdlLCAwLCBzaXplb2YoKmh3ZSkpOwogCSplZ3Jlc3NfZGV2ID0gTlVMTDsKIAorCWlmICh0eXBlID09IFBQRV9QS1RfVFlQRV9CUklER0UgJiYgZGF0YS0+aW5ncmVzc192bGFuICYmCisJICAgIGJyaWRnZV90YWdfaW5ncmVzcykgeworCQlkYXRhLT52bGFuLmhkclswXS5pZCA9IGRhdGEtPmluZ3Jlc3NfdmxhbjsKKwkJZGF0YS0+dmxhbi5udW0gPSAxOworCX0KKworCWlmICh0eXBlID09IFBQRV9QS1RfVFlQRV9CUklER0UgJiYgYnJpZGdlX2luZ3Jlc3NfZXR5cGUpCisJCWRhdGEtPmV0eXBlID0gYnJpZGdlX2luZ3Jlc3NfZXR5cGU7CisKIAl2YWwgPSBGSUVMRF9QUkVQKEFJUk9IQV9GT0VfSUIxX0JJTkRfU1RBVEUsIEFJUk9IQV9GT0VfU1RBVEVfQklORCkgfAogCSAgICAgIEZJRUxEX1BSRVAoQUlST0hBX0ZPRV9JQjFfQklORF9QQUNLRVRfVFlQRSwgdHlwZSkgfAogCSAgICAgIEZJRUxEX1BSRVAoQUlST0hBX0ZPRV9JQjFfQklORF9VRFAsIGw0cHJvdG8gPT0gSVBQUk9UT19VRFApIHwKQEAgLTEzMTEsNiArMTMzMCwxNCBAQAogCQl9IGVsc2UgewogCQkJcmV0dXJuIC1FT1BOT1RTVVBQOwogCQl9CisJCWlmIChmbG93X3J1bGVfbWF0Y2hfa2V5KHJ1bGUsIEZMT1dfRElTU0VDVE9SX0tFWV9WTEFOKSkgeworCQkJc3RydWN0IGZsb3dfbWF0Y2hfdmxhbiBtYXRjaDsKKworCQkJZmxvd19ydWxlX21hdGNoX3ZsYW4ocnVsZSwgJm1hdGNoKTsKKwkJCWlmIChtYXRjaC5rZXktPnZsYW5faWQpCisJCQkJZGF0YS5pbmdyZXNzX3ZsYW4gPQorCQkJCQliZTE2X3RvX2NwdShtYXRjaC5rZXktPnZsYW5faWQpOworCQl9CiAJCWJyZWFrOwogCWNhc2UgRkxPV19ESVNTRUNUT1JfS0VZX0lQVjRfQUREUlM6CiAJCW9mZmxvYWRfdHlwZSA9IFBQRV9QS1RfVFlQRV9JUFY0X0hOQVBUOwo=" | base64 -d > target/linux/airoha/patches-6.18/944-net-airoha-bridge-ingress-vlan.patch
-          test -s target/linux/airoha/patches-6.18/944-net-airoha-bridge-ingress-vlan.patch || { echo "::error::944 补丁写入失败"; exit 1; }
-          for k in "bridge_tag_ingress" "FLOW_DISSECTOR_KEY_VLAN" "be16_to_cpu" "ingress_vlan" "bridge_ingress_etype" "linux/module.h"; do
-            grep -qF "$k" target/linux/airoha/patches-6.18/944-net-airoha-bridge-ingress-vlan.patch \
-              && echo "OK: $k" || { echo "::error::944 缺少 $k"; exit 1; }
-          done
-
-      - name: Accept netfilter bridge flows in the L2 offload path (default off)
-        run: |
-          cd /tmp/pw
-          # ---- 让 nft 下发的桥接流真正被 PPE 接收 ----
-          # 现状：nft 的 `flow add @fb` 走 ndo_setup_tc(TC_SETUP_FT)，
-          # 每条流以 TC_SETUP_CLSFLOWER 下发；但 nft 生成的桥接规则
-          #   1) 没有 FLOW_DISSECTOR_KEY_ETH_ADDRS 键（MAC 靠 ETH 头的
-          #      FLOW_ACTION_MANGLE 改写，offset 0/4 与 4/8）；
-          #   2) 驱动 BRIDGE 分支遇到 MANGLE 一律 -EOPNOTSUPP。
-          # 于是每条 nft 桥接流都被静默拒绝，ppe/bind 恒为 0，
-          # 流量全走内核软件快路径（实测 1.44-1.50 Gbps、CPU 35-52%）。
-          #
-          # 本补丁（只在驱动侧，默认关闭，行为与现在完全一致）：
-          #   1) BRIDGE 缺 ETH_ADDRS 时不再直接拒绝，标记 nft 规则，
-          #      MAC 从动作里的 ETH MANGLE 取（复用现有 mangle_eth）；
-          #   2) BRIDGE 下放行 ETH 类 MANGLE，其它 htype 仍拒绝；
-          #   3) VLAN_PUSH 时若 nft 规则没有 VLAN 键，用动作里的 vid
-          #      补 ingress_vlan；nft 是主机序、tc 是 __be16，
-          #      用 nft_bridge_vlan_swap 选序，避免为猜错字节序再刷一次；
-          #   4) 三个运行时参数（都在 /sys/module/airoha_eth/parameters/）：
-          #      nft_bridge_offload   1=接收 nft 桥接流（默认 0）
-          #      nft_bridge_debug     1=打印规则键位与动作（默认 0）
-          #      nft_bridge_vlan_swap 1=VLAN 按网络序入表项（默认 0=主机序）
-          #
-          # 刷机后先跑纯软件基线，再开：
-          #   echo 1 > /sys/module/airoha_eth/parameters/nft_bridge_offload
-          #   出问题立刻 echo 0，无需重新刷机
-          # 表项里 vlan 值不对就换序（删掉并重发规则，表项是下发时编码的）：
-          #   echo 1 > /sys/module/airoha_eth/parameters/nft_bridge_vlan_swap
-          # 排查：
-          #   echo 1 > /sys/module/airoha_eth/parameters/nft_bridge_debug
-          #   dmesg | grep 'airoha:'
-          echo "LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC0yNyw2ICsyNywxOSBAQAogTU9EVUxFX1BBUk1fREVTQyhicmlkZ2VfaW5ncmVzc19ldHlwZSwKIAkJICJGb3JjZSB0aGUgaW5uZXIgZXRoZXJ0eXBlIGZvciBMMiBicmlkZ2UgZW50cmllcyAoMCA9IG9mZikiKTsKIAorc3RhdGljIGludCBuZnRfYnJpZGdlX29mZmxvYWQ7Cittb2R1bGVfcGFyYW0obmZ0X2JyaWRnZV9vZmZsb2FkLCBpbnQsIDA2NDQpOworTU9EVUxFX1BBUk1fREVTQyhuZnRfYnJpZGdlX29mZmxvYWQsCisJCSAiQWNjZXB0IG5ldGZpbHRlciAobmZ0KSBicmlkZ2UgZmxvd3MgZm9yIEwyIG9mZmxvYWQgKDAgPSBvZmYpIik7CitzdGF0aWMgaW50IG5mdF9icmlkZ2VfZGVidWc7Cittb2R1bGVfcGFyYW0obmZ0X2JyaWRnZV9kZWJ1ZywgaW50LCAwNjQ0KTsKK01PRFVMRV9QQVJNX0RFU0MobmZ0X2JyaWRnZV9kZWJ1ZywKKwkJICJMb2cgbmZ0IGJyaWRnZSBmbG93IHJ1bGVzIGhhbmRsZWQgYnkgdGhlIGRyaXZlciIpOworc3RhdGljIGludCBuZnRfYnJpZGdlX3ZsYW5fc3dhcDsKK21vZHVsZV9wYXJhbShuZnRfYnJpZGdlX3ZsYW5fc3dhcCwgaW50LCAwNjQ0KTsKK01PRFVMRV9QQVJNX0RFU0MobmZ0X2JyaWRnZV92bGFuX3N3YXAsCisJCSAiU3RvcmUgdGhlIG5mdCBWTEFOIGlkIGluIG5ldHdvcmsgYnl0ZSBvcmRlciAoMCA9IGhvc3Qgb3JkZXIpIik7CisKIC8qIFNlcmlhbGl6ZSBhaXJvaGFfZ2RtX2RldiBmbGFncywgUURNQSBwb2ludGVyIGFuZCBQUEUgQ1BVIHBvcnQKICAqIGNvbmZpZ3VyYXRpb24uCiAgKi8KQEAgLTEyNzMsNiArMTI4NiwyNCBAQAogCXJldHVybiBhaXJvaGFfcHBlX2dldF9lbnRyeV9pZGxlX3RpbWUocHBlLCBlLT5kYXRhLmliMSk7CiB9CiAKK3N0YXRpYyB2b2lkIGFpcm9oYV9wcGVfZmxvd19kdW1wKHN0cnVjdCBmbG93X3J1bGUgKnJ1bGUsCisJCQkJIHN0cnVjdCBmbG93X2Nsc19vZmZsb2FkICpmLCBib29sIG5mdF9icmlkZ2UpCit7CisJc3RydWN0IGZsb3dfYWN0aW9uX2VudHJ5ICphY3Q7CisJdW5zaWduZWQgaW50IGk7CisKKwlwcl9pbmZvKCJhaXJvaGE6IGNvb2tpZT0lcHggbmZ0PSVkIGV0aD0lZCB2bGFuPSVkIGJhc2ljPSVkIGN0cmw9JWQgcG9ydHM9JWRcbiIsCisJCSh2b2lkICopZi0+Y29va2llLCBuZnRfYnJpZGdlLAorCQlmbG93X3J1bGVfbWF0Y2hfa2V5KHJ1bGUsIEZMT1dfRElTU0VDVE9SX0tFWV9FVEhfQUREUlMpLAorCQlmbG93X3J1bGVfbWF0Y2hfa2V5KHJ1bGUsIEZMT1dfRElTU0VDVE9SX0tFWV9WTEFOKSwKKwkJZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfQkFTSUMpLAorCQlmbG93X3J1bGVfbWF0Y2hfa2V5KHJ1bGUsIEZMT1dfRElTU0VDVE9SX0tFWV9DT05UUk9MKSwKKwkJZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfUE9SVFMpKTsKKworCWZsb3dfYWN0aW9uX2Zvcl9lYWNoKGksIGFjdCwgJnJ1bGUtPmFjdGlvbikKKwkJcHJfaW5mbygiYWlyb2hhOiAgIGFjdGlvblsldV0gaWQ9JXVcbiIsIGksIGFjdC0+aWQpOworfQorCiBzdGF0aWMgaW50IGFpcm9oYV9wcGVfZmxvd19vZmZsb2FkX3JlcGxhY2Uoc3RydWN0IGFpcm9oYV9ldGggKmV0aCwKIAkJCQkJICAgc3RydWN0IGZsb3dfY2xzX29mZmxvYWQgKmYpCiB7CkBAIC0xMjg1LDYgKzEzMTYsNyBAQAogCXU4IGRzZmllbGQgPSAwLCBsNHByb3RvID0gMDsKIAlzdHJ1Y3QgYWlyb2hhX2ZvZV9lbnRyeSBod2U7CiAJaW50IGVyciwgaSwgb2ZmbG9hZF90eXBlOworCWJvb2wgbmZ0X2JyaWRnZSA9IGZhbHNlOwogCXUxNiBhZGRyX3R5cGUgPSAwOwogCiAJaWYgKHJoYXNodGFibGVfbG9va3VwKCZldGgtPmZsb3dfdGFibGUsICZmLT5jb29raWUsCkBAIC0xMzI3LDYgKzEzNTksMTIgQEAKIAkJCWZsb3dfcnVsZV9tYXRjaF9ldGhfYWRkcnMocnVsZSwgJm1hdGNoKTsKIAkJCW1lbWNweShkYXRhLmV0aC5oX2Rlc3QsIG1hdGNoLmtleS0+ZHN0LCBFVEhfQUxFTik7CiAJCQltZW1jcHkoZGF0YS5ldGguaF9zb3VyY2UsIG1hdGNoLmtleS0+c3JjLCBFVEhfQUxFTik7CisJCX0gZWxzZSBpZiAobmZ0X2JyaWRnZV9vZmZsb2FkKSB7CisJCQkvKiBuZXRmaWx0ZXIgZmxvd3RhYmxlIHJ1bGVzIGNhcnJ5IG5vIGV0aGVybmV0IGFkZHJlc3MKKwkJCSAqIGtleTogdGhlIE1BQyBwYWlyIGFycml2ZXMgYXMgRVRIIGhlYWRlciBtYW5nbGUKKwkJCSAqIGFjdGlvbnMsIHNlZSBmbG93X29mZmxvYWRfZXRoX3NyYy9kc3QoKS4KKwkJCSAqLworCQkJbmZ0X2JyaWRnZSA9IHRydWU7CiAJCX0gZWxzZSB7CiAJCQlyZXR1cm4gLUVPUE5PVFNVUFA7CiAJCX0KQEAgLTEzNTIsOCArMTM5MCwxNSBAQAogCWZsb3dfYWN0aW9uX2Zvcl9lYWNoKGksIGFjdCwgJnJ1bGUtPmFjdGlvbikgewogCQlzd2l0Y2ggKGFjdC0+aWQpIHsKIAkJY2FzZSBGTE9XX0FDVElPTl9NQU5HTEU6Ci0JCQlpZiAob2ZmbG9hZF90eXBlID09IFBQRV9QS1RfVFlQRV9CUklER0UpCi0JCQkJcmV0dXJuIC1FT1BOT1RTVVBQOworCQkJaWYgKG9mZmxvYWRfdHlwZSA9PSBQUEVfUEtUX1RZUEVfQlJJREdFKSB7CisJCQkJaWYgKCFuZnRfYnJpZGdlIHx8CisJCQkJICAgIGFjdC0+bWFuZ2xlLmh0eXBlICE9CisJCQkJCSAgICBGTE9XX0FDVF9NQU5HTEVfSERSX1RZUEVfRVRIKQorCQkJCQlyZXR1cm4gLUVPUE5PVFNVUFA7CisKKwkJCQlhaXJvaGFfcHBlX2Zsb3dfbWFuZ2xlX2V0aChhY3QsICZkYXRhLmV0aCk7CisJCQkJYnJlYWs7CisJCQl9CiAKIAkJCWlmIChhY3QtPm1hbmdsZS5odHlwZSA9PSBGTE9XX0FDVF9NQU5HTEVfSERSX1RZUEVfRVRIKQogCQkJCWFpcm9oYV9wcGVfZmxvd19tYW5nbGVfZXRoKGFjdCwgJmRhdGEuZXRoKTsKQEAgLTEzNjksNiArMTQxNCwxNSBAQAogCQkJICAgIGFjdC0+dmxhbi5wcm90byAhPSBodG9ucyhFVEhfUF84MDIxUSkpCiAJCQkJcmV0dXJuIC1FT1BOT1RTVVBQOwogCisJCQkvKiBuZnQgcmVwb3J0cyB0aGUgVkxBTiBpZCBpbiBob3N0IG9yZGVyIHdoaWxlIHRjIHN0b3JlcworCQkJICogaXQgYXMgX19iZTE2OyBuZnRfYnJpZGdlX3ZsYW5fc3dhcCBzZWxlY3RzIHdoaWNoIGZvcm0KKwkJCSAqIGVuZHMgdXAgaW4gdGhlIEwyIGtleS4KKwkJCSAqLworCQkJaWYgKG5mdF9icmlkZ2UgJiYgIWRhdGEuaW5ncmVzc192bGFuKQorCQkJCWRhdGEuaW5ncmVzc192bGFuID0gbmZ0X2JyaWRnZV92bGFuX3N3YXAgPworCQkJCQkodTE2KWh0b25zKGFjdC0+dmxhbi52aWQpIDoKKwkJCQkJYWN0LT52bGFuLnZpZDsKKwogCQkJZGF0YS52bGFuLmhkcltkYXRhLnZsYW4ubnVtXS5pZCA9IGFjdC0+dmxhbi52aWQ7CiAJCQlkYXRhLnZsYW4uaGRyW2RhdGEudmxhbi5udW1dLnByb3RvID0gYWN0LT52bGFuLnByb3RvOwogCQkJZGF0YS52bGFuLm51bSsrOwpAQCAtMTM4Nyw2ICsxNDQxLDEzIEBACiAJCX0KIAl9CiAKKwlpZiAobmZ0X2JyaWRnZV9kZWJ1ZykgeworCQlhaXJvaGFfcHBlX2Zsb3dfZHVtcChydWxlLCBmLCBuZnRfYnJpZGdlKTsKKwkJcHJfaW5mbygiYWlyb2hhOiBsMiBkc3Q9JXBNIHNyYz0lcE0gdmxhbj0ldSBldHlwZT0weCV4IHBwcG9lPSV1IG52bGFuPSV1XG4iLAorCQkJZGF0YS5ldGguaF9kZXN0LCBkYXRhLmV0aC5oX3NvdXJjZSwgZGF0YS5pbmdyZXNzX3ZsYW4sCisJCQlkYXRhLmV0eXBlLCBkYXRhLnBwcG9lLm51bSwgZGF0YS52bGFuLm51bSk7CisJfQorCiAJaWYgKCFpc192YWxpZF9ldGhlcl9hZGRyKGRhdGEuZXRoLmhfc291cmNlKSB8fAogCSAgICAhaXNfdmFsaWRfZXRoZXJfYWRkcihkYXRhLmV0aC5oX2Rlc3QpKQogCQlyZXR1cm4gLUVJTlZBTDsK" | base64 -d > target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch
-          test -s target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch || { echo "::error::946 补丁写入失败"; exit 1; }
-          for k in "nft_bridge_offload" "nft_bridge_debug" "nft_bridge_vlan_swap" "FLOW_ACT_MANGLE_HDR_TYPE_ETH" "flow_action_for_each" "airoha_ppe_flow_dump" "ingress_vlan"; do
-            grep -qF "$k" target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch \
-              && echo "OK: $k" || { echo "::error::946 缺少 $k"; exit 1; }
-          done
 
       - name: Update and install feeds
         run: |
@@ -339,7 +306,6 @@ jobs:
           # 这两个包跟固件毫无关系，删目录后重新生成 kconfig 元数据即可
           find /tmp/pw/feeds /tmp/pw/package/feeds -maxdepth 5 -name "*fkwnopd*" -exec rm -rf {} + 2>/dev/null || true
           rm -rf /tmp/pw/tmp/.config-package.in /tmp/pw/tmp/.packageinfo
-
 
           # ---- PPE L2B 桥接卸载试验：把 tc 下发通道编进固件 ----
           # 驱动只认 tc-flower 下发 L2B 表项（addr_type==0 -> PPE_PKT_TYPE_BRIDGE），
@@ -379,6 +345,7 @@ jobs:
             echo "::error::以下必需项没能进最终 .config：${MISSING}"
             exit 1
           fi
+
       - name: Download sources, compile, collect outputs, and clean all junk
         run: |
           cd /tmp/pw
