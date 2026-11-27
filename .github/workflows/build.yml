@@ -234,10 +234,32 @@ jobs:
           find /tmp/pw/feeds /tmp/pw/package/feeds -maxdepth 5 -name "*fkwnopd*" -exec rm -rf {} + 2>/dev/null || true
           rm -rf /tmp/pw/tmp/.config-package.in /tmp/pw/tmp/.packageinfo
 
+
+          # ---- PPE L2B 桥接卸载试验：把 tc 下发通道编进固件 ----
+          # 驱动只认 tc-flower 下发 L2B 表项（addr_type==0 -> PPE_PKT_TYPE_BRIDGE），
+          # 而固件原先既没有 tc 二进制，也没有 cls_flower，所以硬件桥接表项永远拿不到活。
+          # 这三个包只增加用户态工具和内核模块，不改任何网络/防火墙配置，刷机后行为与原固件一致。
+          # tc 系包共用 /sbin/tc 这个 ALTERNATIVES 入口，先把 tiny/bpf 变体关掉，避免冲突
+          sed -i 's|^CONFIG_PACKAGE_tc-tiny=y|# CONFIG_PACKAGE_tc-tiny is not set|' .config
+          sed -i 's|^CONFIG_PACKAGE_tc-bpf=y|# CONFIG_PACKAGE_tc-bpf is not set|' .config
+          for opt in CONFIG_PACKAGE_tc-full=y CONFIG_PACKAGE_kmod-sched-flower=y CONFIG_PACKAGE_kmod-sched-core=y; do
+            key="${opt%%=*}"
+            if grep -q "^${key}=" .config; then
+              sed -i "s|^${key}=.*|${opt}|" .config
+            else
+              echo "${opt}" >> .config
+            fi
+          done
+
           make defconfig
           echo "选中的设备："
           grep -E "^CONFIG_TARGET_DEVICE_airoha_an758[13]_DEVICE_.*=y" .config | sed 's/=y//'
           grep -E "^CONFIG_LUCI_LANG_zh_Hans=|^CONFIG_PACKAGE_luci-theme-" .config
+          # 校验 tc / flower 真的落进最终 .config，没选中就直接失败，避免白编一版
+          for pkg in tc-full kmod-sched-flower kmod-sched-core; do
+            grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || { echo "::error::${pkg} 未被选中，构建中止"; exit 1; }
+          done
+          grep -E "^CONFIG_PACKAGE_(tc-full|kmod-sched-flower|kmod-sched-core)=y"
 
       - name: Download sources, compile, collect outputs, and clean all junk
         run: |
