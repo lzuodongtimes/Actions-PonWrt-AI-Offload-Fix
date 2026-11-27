@@ -264,6 +264,40 @@ jobs:
               && echo "OK: $k" || { echo "::error::944 缺少 $k"; exit 1; }
           done
 
+      - name: Accept netfilter bridge flows in the L2 offload path (default off)
+        run: |
+          cd /tmp/pw
+          # ---- 让 nft 下发的桥接流真正被 PPE 接收 ----
+          # 现状：nft 的 `flow add @fb` 走 ndo_setup_tc(TC_SETUP_FT)，
+          # 每条流以 TC_SETUP_CLSFLOWER 下发；但 nft 生成的桥接规则
+          #   1) 没有 FLOW_DISSECTOR_KEY_ETH_ADDRS 键（MAC 靠 ETH 头的
+          #      FLOW_ACTION_MANGLE 改写，offset 0/4 与 4/8）；
+          #   2) 驱动 BRIDGE 分支遇到 MANGLE 一律 -EOPNOTSUPP。
+          # 于是每条 nft 桥接流都被静默拒绝，ppe/bind 恒为 0，
+          # 流量全走内核软件快路径（实测 1.44-1.50 Gbps、CPU 35-52%）。
+          #
+          # 本补丁（只在驱动侧，默认关闭，行为与现在完全一致）：
+          #   1) BRIDGE 缺 ETH_ADDRS 时不再直接拒绝，标记 nft 规则，
+          #      MAC 从动作里的 ETH MANGLE 取（复用现有 mangle_eth）；
+          #   2) BRIDGE 下放行 ETH 类 MANGLE，其它 htype 仍拒绝；
+          #   3) VLAN_PUSH 时若 nft 规则没有 VLAN 键，用动作里的 vid
+          #      补 ingress_vlan（nft 是主机序，tc 是 __be16，故按原值取）；
+          #   4) 两个运行时参数：nft_bridge_offload（默认 0）、
+          #      nft_bridge_debug（默认 0，打印规则键位与动作）。
+          #
+          # 刷机后先跑一次纯软件基线，再开：
+          #   echo 1 > /sys/module/airoha_eth/parameters/nft_bridge_offload
+          #   出问题立刻 echo 0，无需重新刷机
+          # 排查时：
+          #   echo 1 > /sys/module/airoha_eth/parameters/nft_bridge_debug
+          #   dmesg | grep airoha: 
+          echo "LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC0yNyw2ICsyNywxNSBAQAogTU9EVUxFX1BBUk1fREVTQyhicmlkZ2VfaW5ncmVzc19ldHlwZSwKIAkJICJGb3JjZSB0aGUgaW5uZXIgZXRoZXJ0eXBlIGZvciBMMiBicmlkZ2UgZW50cmllcyAoMCA9IG9mZikiKTsKIAorc3RhdGljIGludCBuZnRfYnJpZGdlX29mZmxvYWQ7Cittb2R1bGVfcGFyYW0obmZ0X2JyaWRnZV9vZmZsb2FkLCBpbnQsIDA2NDQpOworTU9EVUxFX1BBUk1fREVTQyhuZnRfYnJpZGdlX29mZmxvYWQsCisJCSAiQWNjZXB0IG5ldGZpbHRlciAobmZ0KSBicmlkZ2UgZmxvd3MgZm9yIEwyIG9mZmxvYWQgKDAgPSBvZmYpIik7CitzdGF0aWMgaW50IG5mdF9icmlkZ2VfZGVidWc7Cittb2R1bGVfcGFyYW0obmZ0X2JyaWRnZV9kZWJ1ZywgaW50LCAwNjQ0KTsKK01PRFVMRV9QQVJNX0RFU0MobmZ0X2JyaWRnZV9kZWJ1ZywKKwkJICJMb2cgbmZ0IGJyaWRnZSBmbG93IHJ1bGVzIGhhbmRsZWQgYnkgdGhlIGRyaXZlciIpOworCiAvKiBTZXJpYWxpemUgYWlyb2hhX2dkbV9kZXYgZmxhZ3MsIFFETUEgcG9pbnRlciBhbmQgUFBFIENQVSBwb3J0CiAgKiBjb25maWd1cmF0aW9uLgogICovCkBAIC0xMjczLDYgKzEyODIsMjQgQEAKIAlyZXR1cm4gYWlyb2hhX3BwZV9nZXRfZW50cnlfaWRsZV90aW1lKHBwZSwgZS0+ZGF0YS5pYjEpOwogfQogCitzdGF0aWMgdm9pZCBhaXJvaGFfcHBlX2Zsb3dfZHVtcChzdHJ1Y3QgZmxvd19ydWxlICpydWxlLAorCQkJCSBzdHJ1Y3QgZmxvd19jbHNfb2ZmbG9hZCAqZiwgYm9vbCBuZnRfYnJpZGdlKQoreworCXN0cnVjdCBmbG93X2FjdGlvbl9lbnRyeSAqYWN0OworCXVuc2lnbmVkIGludCBpOworCisJcHJfaW5mbygiYWlyb2hhOiBjb29raWU9JXB4IG5mdD0lZCBldGg9JWQgdmxhbj0lZCBiYXNpYz0lZCBjdHJsPSVkIHBvcnRzPSVkXG4iLAorCQkodm9pZCAqKWYtPmNvb2tpZSwgbmZ0X2JyaWRnZSwKKwkJZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfRVRIX0FERFJTKSwKKwkJZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfVkxBTiksCisJCWZsb3dfcnVsZV9tYXRjaF9rZXkocnVsZSwgRkxPV19ESVNTRUNUT1JfS0VZX0JBU0lDKSwKKwkJZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfQ09OVFJPTCksCisJCWZsb3dfcnVsZV9tYXRjaF9rZXkocnVsZSwgRkxPV19ESVNTRUNUT1JfS0VZX1BPUlRTKSk7CisKKwlmbG93X2FjdGlvbl9mb3JfZWFjaChpLCBhY3QsICZydWxlLT5hY3Rpb24pCisJCXByX2luZm8oImFpcm9oYTogICBhY3Rpb25bJXVdIGlkPSV1XG4iLCBpLCBhY3QtPmlkKTsKK30KKwogc3RhdGljIGludCBhaXJvaGFfcHBlX2Zsb3dfb2ZmbG9hZF9yZXBsYWNlKHN0cnVjdCBhaXJvaGFfZXRoICpldGgsCiAJCQkJCSAgIHN0cnVjdCBmbG93X2Nsc19vZmZsb2FkICpmKQogewpAQCAtMTI4NSw2ICsxMzEyLDcgQEAKIAl1OCBkc2ZpZWxkID0gMCwgbDRwcm90byA9IDA7CiAJc3RydWN0IGFpcm9oYV9mb2VfZW50cnkgaHdlOwogCWludCBlcnIsIGksIG9mZmxvYWRfdHlwZTsKKwlib29sIG5mdF9icmlkZ2UgPSBmYWxzZTsKIAl1MTYgYWRkcl90eXBlID0gMDsKIAogCWlmIChyaGFzaHRhYmxlX2xvb2t1cCgmZXRoLT5mbG93X3RhYmxlLCAmZi0+Y29va2llLApAQCAtMTMyNyw2ICsxMzU1LDEyIEBACiAJCQlmbG93X3J1bGVfbWF0Y2hfZXRoX2FkZHJzKHJ1bGUsICZtYXRjaCk7CiAJCQltZW1jcHkoZGF0YS5ldGguaF9kZXN0LCBtYXRjaC5rZXktPmRzdCwgRVRIX0FMRU4pOwogCQkJbWVtY3B5KGRhdGEuZXRoLmhfc291cmNlLCBtYXRjaC5rZXktPnNyYywgRVRIX0FMRU4pOworCQl9IGVsc2UgaWYgKG5mdF9icmlkZ2Vfb2ZmbG9hZCkgeworCQkJLyogbmV0ZmlsdGVyIGZsb3d0YWJsZSBydWxlcyBjYXJyeSBubyBldGhlcm5ldCBhZGRyZXNzCisJCQkgKiBrZXk6IHRoZSBNQUMgcGFpciBhcnJpdmVzIGFzIEVUSCBoZWFkZXIgbWFuZ2xlCisJCQkgKiBhY3Rpb25zLCBzZWUgZmxvd19vZmZsb2FkX2V0aF9zcmMvZHN0KCkuCisJCQkgKi8KKwkJCW5mdF9icmlkZ2UgPSB0cnVlOwogCQl9IGVsc2UgewogCQkJcmV0dXJuIC1FT1BOT1RTVVBQOwogCQl9CkBAIC0xMzUyLDggKzEzODYsMTUgQEAKIAlmbG93X2FjdGlvbl9mb3JfZWFjaChpLCBhY3QsICZydWxlLT5hY3Rpb24pIHsKIAkJc3dpdGNoIChhY3QtPmlkKSB7CiAJCWNhc2UgRkxPV19BQ1RJT05fTUFOR0xFOgotCQkJaWYgKG9mZmxvYWRfdHlwZSA9PSBQUEVfUEtUX1RZUEVfQlJJREdFKQotCQkJCXJldHVybiAtRU9QTk9UU1VQUDsKKwkJCWlmIChvZmZsb2FkX3R5cGUgPT0gUFBFX1BLVF9UWVBFX0JSSURHRSkgeworCQkJCWlmICghbmZ0X2JyaWRnZSB8fAorCQkJCSAgICBhY3QtPm1hbmdsZS5odHlwZSAhPQorCQkJCQkgICAgRkxPV19BQ1RfTUFOR0xFX0hEUl9UWVBFX0VUSCkKKwkJCQkJcmV0dXJuIC1FT1BOT1RTVVBQOworCisJCQkJYWlyb2hhX3BwZV9mbG93X21hbmdsZV9ldGgoYWN0LCAmZGF0YS5ldGgpOworCQkJCWJyZWFrOworCQkJfQogCiAJCQlpZiAoYWN0LT5tYW5nbGUuaHR5cGUgPT0gRkxPV19BQ1RfTUFOR0xFX0hEUl9UWVBFX0VUSCkKIAkJCQlhaXJvaGFfcHBlX2Zsb3dfbWFuZ2xlX2V0aChhY3QsICZkYXRhLmV0aCk7CkBAIC0xMzY5LDYgKzE0MTAsMTIgQEAKIAkJCSAgICBhY3QtPnZsYW4ucHJvdG8gIT0gaHRvbnMoRVRIX1BfODAyMVEpKQogCQkJCXJldHVybiAtRU9QTk9UU1VQUDsKIAorCQkJLyogbmZ0IHJlcG9ydHMgdGhlIFZMQU4gaWQgaW4gaG9zdCBvcmRlciAodGMgc3RvcmVzIGl0CisJCQkgKiBhcyBfX2JlMTYpLCBzbyB0YWtlIGl0IGFzLWlzIGZvciB0aGUgTDIga2V5LgorCQkJICovCisJCQlpZiAobmZ0X2JyaWRnZSAmJiAhZGF0YS5pbmdyZXNzX3ZsYW4pCisJCQkJZGF0YS5pbmdyZXNzX3ZsYW4gPSBhY3QtPnZsYW4udmlkOworCiAJCQlkYXRhLnZsYW4uaGRyW2RhdGEudmxhbi5udW1dLmlkID0gYWN0LT52bGFuLnZpZDsKIAkJCWRhdGEudmxhbi5oZHJbZGF0YS52bGFuLm51bV0ucHJvdG8gPSBhY3QtPnZsYW4ucHJvdG87CiAJCQlkYXRhLnZsYW4ubnVtKys7CkBAIC0xMzg3LDYgKzE0MzQsMTMgQEAKIAkJfQogCX0KIAorCWlmIChuZnRfYnJpZGdlX2RlYnVnKSB7CisJCWFpcm9oYV9wcGVfZmxvd19kdW1wKHJ1bGUsIGYsIG5mdF9icmlkZ2UpOworCQlwcl9pbmZvKCJhaXJvaGE6IGwyIGRzdD0lcE0gc3JjPSVwTSB2bGFuPSV1IGV0eXBlPTB4JXggcHBwb2U9JXUgbnZsYW49JXVcbiIsCisJCQlkYXRhLmV0aC5oX2Rlc3QsIGRhdGEuZXRoLmhfc291cmNlLCBkYXRhLmluZ3Jlc3NfdmxhbiwKKwkJCWRhdGEuZXR5cGUsIGRhdGEucHBwb2UubnVtLCBkYXRhLnZsYW4ubnVtKTsKKwl9CisKIAlpZiAoIWlzX3ZhbGlkX2V0aGVyX2FkZHIoZGF0YS5ldGguaF9zb3VyY2UpIHx8CiAJICAgICFpc192YWxpZF9ldGhlcl9hZGRyKGRhdGEuZXRoLmhfZGVzdCkpCiAJCXJldHVybiAtRUlOVkFMOwo=" | base64 -d > target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch
+          test -s target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch || { echo "::error::946 补丁写入失败"; exit 1; }
+          for k in "nft_bridge_offload" "nft_bridge_debug" "FLOW_ACT_MANGLE_HDR_TYPE_ETH" "flow_action_for_each" "airoha_ppe_flow_dump" "ingress_vlan"; do
+            grep -qF "$k" target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch \
+              && echo "OK: $k" || { echo "::error::946 缺少 $k"; exit 1; }
+          done
+
       - name: Update and install feeds
         run: |
           cd /tmp/pw
