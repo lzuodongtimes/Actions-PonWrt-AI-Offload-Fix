@@ -237,30 +237,42 @@ jobs:
 
           # ---- PPE L2B 桥接卸载试验：把 tc 下发通道编进固件 ----
           # 驱动只认 tc-flower 下发 L2B 表项（addr_type==0 -> PPE_PKT_TYPE_BRIDGE），
-          # 而固件原先既没有 tc 二进制，也没有 cls_flower，所以硬件桥接表项永远拿不到活。
-          # 这三个包只增加用户态工具和内核模块，不改任何网络/防火墙配置，刷机后行为与原固件一致。
-          # tc 系包共用 /sbin/tc 这个 ALTERNATIVES 入口，先把 tiny/bpf 变体关掉，避免冲突
-          sed -i 's|^CONFIG_PACKAGE_tc-tiny=y|# CONFIG_PACKAGE_tc-tiny is not set|' .config
-          sed -i 's|^CONFIG_PACKAGE_tc-bpf=y|# CONFIG_PACKAGE_tc-bpf is not set|' .config
-          for opt in CONFIG_PACKAGE_tc-full=y CONFIG_PACKAGE_kmod-sched-flower=y CONFIG_PACKAGE_kmod-sched-core=y; do
-            key="${opt%%=*}"
-            if grep -q "^${key}=" .config; then
-              sed -i "s|^${key}=.*|${opt}|" .config
-            else
-              echo "${opt}" >> .config
-            fi
+          # 固件原先既没有 tc 二进制、也没有 cls_flower，硬件桥接表项永远拿不到活。
+          # 这里只增加用户态工具和内核模块，不改任何网络/防火墙配置，刷机后行为与原固件一致。
+          # tc 三个变体共用 /sbin/tc（ALTERNATIVES），先全部关掉再逐个试，避免互相抢占
+          for key in CONFIG_PACKAGE_tc-tiny CONFIG_PACKAGE_tc-bpf CONFIG_PACKAGE_tc-full; do
+            sed -i "s|^${key}=.*|# ${key} is not set|" .config
           done
-
+          # 内核侧必选：flower 分类器 + 它依赖的 sched-core（含 act_mirred / sch_ingress）
+          for key in CONFIG_PACKAGE_kmod-sched-core CONFIG_PACKAGE_kmod-sched-flower; do
+            sed -i "s|^# ${key} is not set|${key}=y|" .config
+            grep -q "^${key}=y" .config || echo "${key}=y" >> .config
+          done
+          # 用户态先只为 full，被 kconfig 丢掉再退让
+          echo "CONFIG_PACKAGE_tc-full=y" >> .config
           make defconfig
           echo "选中的设备："
           grep -E "^CONFIG_TARGET_DEVICE_airoha_an758[13]_DEVICE_.*=y" .config | sed 's/=y//'
           grep -E "^CONFIG_LUCI_LANG_zh_Hans=|^CONFIG_PACKAGE_luci-theme-" .config
-          # 校验 tc / flower 真的落进最终 .config，没选中就直接失败，避免白编一版
-          for pkg in tc-full kmod-sched-flower kmod-sched-core; do
-            grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || { echo "::error::${pkg} 未被选中，构建中止"; exit 1; }
+          # tc 变体可能因依赖缺失被 kconfig 丢掉：full -> bpf -> tiny 逐级退让
+          if ! grep -qE "^CONFIG_PACKAGE_tc-(full|bpf|tiny)=y" .config; then
+            for v in tc-bpf tc-tiny; do
+              echo "CONFIG_PACKAGE_${v}=y" >> .config
+              make defconfig
+              grep -qE "^CONFIG_PACKAGE_tc-(full|bpf|tiny)=y" .config && break
+            done
+          fi
+          echo "--- tc / sched 相关最终状态："
+          grep -E "^CONFIG_PACKAGE_(tc-|kmod-sched-(core|flower)|libxtables|libbpf)" .config || true
+          MISSING=""
+          for pkg in kmod-sched-core kmod-sched-flower; do
+            grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || MISSING="${MISSING} ${pkg}"
           done
-          grep -E "^CONFIG_PACKAGE_(tc-full|kmod-sched-flower|kmod-sched-core)=y"
-
+          grep -qE "^CONFIG_PACKAGE_tc-(full|bpf|tiny)=y" .config || MISSING="${MISSING} tc"
+          if [ -n "${MISSING}" ]; then
+            echo "::error::以下必需项没能进最终 .config：${MISSING}"
+            exit 1
+          fi
       - name: Download sources, compile, collect outputs, and clean all junk
         run: |
           cd /tmp/pw
