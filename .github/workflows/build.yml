@@ -197,6 +197,26 @@ jobs:
           rm -f /tmp/hw.uci
           grep -n "flow_offloading" "$FWCFG"
 
+      - name: Allow L2 bridge offload for manually installed tc rules
+        run: |
+          cd /tmp/pw
+          # ---- 让 airoha PPE 接受手工 tc 下发的二层桥接表项 ----
+          # 实测：驱动在本机只接受 nft 流表那条路下发的规则——它硬性要求
+          # FLOW_DISSECTOR_KEY_META，而 tc-flower 只在 mask 带 meta 时才填这个键，
+          # tc 命令行无法指定，于是桥接表项一律 -EOPNOTSUPP（tc 里显示 not_in_hw），
+          # PPE 从来没收到过一条桥接请求（npu_attached 能变 1，但 ppe/bind 恒空）。
+          # 另外桥接表项的 l2->etype 只在 PPPoE push / DSA 端口时赋值，纯二层规则恒为 0。
+          # 本补丁只改三处：去掉 META 硬性检查；从 BASIC 取 n_proto；桥接表项 etype
+          # 为空时用它填充。不碰 nft / 现有流表路径，也不改任何用户态配置。
+          echo "LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9ldGguaAorKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX2V0aC5oCkBAIC01NDIsNiArNTQyLDcgQEAKIAkJdTE2IHNpZDsKIAkJdTggbnVtOwogCX0gcHBwb2U7CisJdTE2IGV0eXBlOwogfTsKIAogZW51bSBhaXJvaGFfZmxvd19lbnRyeV90eXBlIHsKLS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC01ODMsNiArNTgzLDkgQEAKIAkJbDItPmV0eXBlID0gRVRIX1BfUFBQX1NFUzsKIAl9CiAKKwlpZiAodHlwZSA9PSBQUEVfUEtUX1RZUEVfQlJJREdFICYmICFsMi0+ZXR5cGUgJiYgZGF0YS0+ZXR5cGUpCisJCWwyLT5ldHlwZSA9IGRhdGEtPmV0eXBlOworCiAJcmV0dXJuIDA7CiB9CiAKQEAgLTEyNjksOSArMTI3Miw2IEBACiAJCQkgICAgICBhaXJvaGFfZmxvd190YWJsZV9wYXJhbXMpKQogCQlyZXR1cm4gLUVFWElTVDsKIAotCWlmICghZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfTUVUQSkpCi0JCXJldHVybiAtRU9QTk9UU1VQUDsKLQogCWlmIChmbG93X3J1bGVfbWF0Y2hfa2V5KHJ1bGUsIEZMT1dfRElTU0VDVE9SX0tFWV9DT05UUk9MKSkgewogCQlzdHJ1Y3QgZmxvd19tYXRjaF9jb250cm9sIG1hdGNoOwogCkBAIC0xMjg5LDggKzEyODksNyBAQAogCiAJCWZsb3dfcnVsZV9tYXRjaF9iYXNpYyhydWxlLCAmbWF0Y2gpOwogCQlsNHByb3RvID0gbWF0Y2gua2V5LT5pcF9wcm90bzsKLQl9IGVsc2UgewotCQlyZXR1cm4gLUVPUE5PVFNVUFA7CisJCWRhdGEuZXR5cGUgPSBudG9ocyhtYXRjaC5rZXktPm5fcHJvdG8pOwogCX0KIAogCWlmIChmbG93X3J1bGVfbWF0Y2hfa2V5KHJ1bGUsIEZMT1dfRElTU0VDVE9SX0tFWV9JUCkpIHsK" | base64 -d > target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch
+          test -s target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch || { echo "::error::942 补丁写入失败"; exit 1; }
+          head -2 target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch
+          # 补丁落地自检：确认补丁文件里三处改动都在
+          for k in "FLOW_DISSECTOR_KEY_META" "data.etype = ntohs" "type == PPE_PKT_TYPE_BRIDGE && !l2->etype"; do
+            grep -qF "$k" target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch \
+              && echo "OK: $k" || { echo "::error::942 补丁缺少 $k"; exit 1; }
+          done
+
       - name: Update and install feeds
         run: |
           cd /tmp/pw
