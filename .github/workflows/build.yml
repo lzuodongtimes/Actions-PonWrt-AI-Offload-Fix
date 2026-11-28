@@ -439,10 +439,25 @@ jobs:
               exit 1
             fi
           fi
-          # 逐个校验 sha256，防止上传的是半截文件
-          for s in $(find "$OUT" -name sha256sums); do
-            ( cd "$(dirname "$s")" && sha256sum -c "$(basename "$s")" )
-          done
+          # 逐个校验 sha256，防止上传的是半截文件。
+          # 注意：sha256sums 里还列着 config.buildinfo / feeds.buildinfo /
+          # *.manifest / profiles.json / version.buildinfo，这些不随固件发布，
+          # 直接 sha256sum -c 整份清单会因“找不到文件”返回 1。只校验实际要发布的那几个。
+          SUM=$(find "$OUT" -name sha256sums | head -n1)
+          VERIFIED=0
+          while IFS= read -r line; do
+            f=$(printf '%s\n' "$line" | sed 's/.*[ *]//')
+            [ -f "$OUT/$f" ] || continue
+            ( cd "$OUT" && printf '%s\n' "$line" | sha256sum -c - ) || {
+              echo "::error::校验失败：$f"; exit 1;
+            }
+            VERIFIED=$((VERIFIED+1))
+          done < "$SUM"
+          echo "已校验文件数：$VERIFIED"
+          if [ "$VERIFIED" -lt 3 ]; then
+            echo "::error::校验覆盖的文件太少（$VERIFIED），产物可能不完整"
+            exit 1
+          fi
 
           # 只清本次编译产生的中间产物
           rm -rf build_dir/ staging_dir/ logs/ bin/ dl/ tmp/ .config.old 2>/dev/null || true
