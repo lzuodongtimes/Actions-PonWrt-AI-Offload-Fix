@@ -1,4 +1,4 @@
-name: apply-948-patch
+name: apply-948-v2
 
 on:
   push:
@@ -22,12 +22,89 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
-      - name: 拉取并执行拼接脚本
+      - name: 生成脚本
+        run: |
+          cat > /tmp/a948.py <<'PYEOF'
+          import base64, gzip, hashlib, os, sys
+
+          B64 = "H4sIAAlrCmsC/51WbVPiSBD+LL+iz621QALyoiyupyVKdClf4ATv9qquampIJmSKkHAzE1nvav/7dU+CoHBbu+sHSXp6ep5++unOVCoV4Ae+kk9C6YNYmANhQqHogUuVhDz/YfO5qHqFcrkM4+93Pz+HSr3utKCM/z/A+XkB3snYi1JfwK+RjNMvB0nA5hE3QaJm1fBsc325yHzxJD2x1UeFXIeGjyO7XH67rMXfLJDR270EWs6fWlvM86lhXqS3rKgkNTYQpdY8ptQOa06jbnObJX4aCTbnis+KcWDYWEl/IthTxGOmF3zugIyNA7XW4WHppAB3/e7jrcsGnYc71nWHl9v3FGBnB3aHJlECkGxAJ/j9tnMP0sdwgKgWiZrC+NkISJQvFBRrcAphok32XtrFw8racCM9AgD5Eb4IeBoZexQ6vEK/xeU1+PIG+G1bCmXC3osnSmidoeZapzPhAxbVpnLbyPFAECULnYFPgiBD/YI7bR2+4B5PmBYmRTrXLF4ovOkrS9QIpSEIAK8ck9lMGhv7KUEOV4pl6weEyaKojUo9A0sBwf6sVCj/ixHJMlfIR1CcZUkC7K52fwSL7/R9FKVggWWPFlFutSiyZ6Lq9L3/V7y7jPWzmW5N1dlWcCL3awEKcLAPQ6Ekj+Q/YsnFxLf9hhXhE+3Ab927DswTTBfFxWMfBgMXLgePaFOmALCP2cSBnKQKS5XE1azva62W7fxau5H3PirZPM8F1veq59522bU7KnZ6D/1PHXbVd1nvos4uevdd1NTljTtioz8HrgPhQlTluE79siMDKOYQpWYfjtr1IpatcoZDqAR7e5BFPyV8bHCTRWAXD73utVsCqtvOBjnlMgXeQRYGqFGhnrImC7nyF1yJSiQ4jjfqtEzDU/FMjUAjAU2gk1R5Au46l1XYP6BIhDdqjKs+NxwzRXT0VM0OttaTdTc5bmx6ofEkH55HdadN47PVduo1y+LOmmCDRJBAlsLlvq90cW+sHEBKWOirop6OS5Y7on01KFmUJNN0zgKuTXHPkhg1mO1ABygAYbRyyk/LV1m22w4JjXErtiYC2yJ/2KDZajNn+Q3yrAJMp2MbWsRGPVNBET3WHaE6oL6wRa7WHZRrGkeJN/2IsfRcxix7ZePQpsDohXL9mnHXbBxaATYPm8ihpW6cJBGspixSEvBICwKX1ltA/LFcojU04qFvO5EyKedS3KCzuIe0V85WRCGXQeXMw0UpMkrB/uVEbDJaIieFB6kYKq77uTcc5UpoHjdsNof15osSVp79wX1/NHwcDCiVrxY5IcQ5GiXcZ99oDOqbX6z4conb8YDWbHBunR1U4s0tp1BEEkvbvy4Iy2bLPRoRWH7FBPfConQATciTwo9P5SxbJhVhdnohjRdiy3umcib93OpxLeDqtv8H61yOev17dte5v751P2Y0fTiuWZra9aNl0dNmA0geVC0243qKSNeUOMH+MYnhEYvTmRWhFJpkWIIK1JfSiJOFA74Mgg1Z2HG8Lgs6B85eH7lWVwpQ+YFrFzI5TieB/sHr19o2IqZRbxMv9JPTYrW4GsTdqxG7HPQfRsjn8GY5l6+7dw3W634uOeDRtM9mSSawb3w4Z6WMjlyfNduU0HWvevcuG36i2o1GD72Lx5Fb3ITMss8JjZfv5QnN1fD7+cnciZd264h4oZ9jy8vbOwENKjuZrFDoNqKX94KVF+zbsUVKs3PrZXrCa1c7rykE3mb27UPJ6unNRePkp64mlvJ3MsDOg8v+/VXvGi9mF4/X7GpYsPe+LUzLWJr/SYeQvRM4HQv/ATFf8xglDAAA"
+          PATCH_SHA = "656b79548db646251108a4c04b176a867ae522229a672e7524fbdd0226440b00"
+          BUILD = ".github/workflows/build.yml"
+          BUILD_SHA = "0e517fdacee8cdf63d12e0db6f41c2fbe8d4e25d51d882d9aa94297ee99ae53a"
+          BUILD_SIZE = 31163
+          PATCH_PATH = "patches/948-net-airoha-bridge-diag.patch"
+
+          BLOCK = '          # 948（v15）：桥接诊断计数器 + 可指定默认 ingress VLAN。\n          # 补丁文件随仓库分发（patches/948-net-airoha-bridge-diag.patch），这里直接拷进来。\n          cp "${{ github.workspace }}/patches/948-net-airoha-bridge-diag.patch" \\\n             target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch\n\n'
+          OLD_LIST = '947-net-airoha-accept-nft-bridge-ports.patch; do\n'
+          NEW_LIST = '947-net-airoha-accept-nft-bridge-ports.patch \\\n                   target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch; do\n'
+          OLD_CHK = '          check target/linux/airoha/patches-6.18/947-net-airoha-accept-nft-bridge-ports.patch \\\n                "FLOW_DISSECTOR_KEY_PORTS" "offload_type != PPE_PKT_TYPE_BRIDGE" "ETH header mangling is handled"\n'
+          NEW_CHK = '          check target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch \\\n                "bridge_default_vlan" "bridge_dbg_check" "bridge_dbg_l2hit" "bridge_dbg_commit" "airoha_ppe_bridge_dbg_show"\n'
+
+
+          def stage_patch():
+              raw = gzip.decompress(base64.b64decode(B64))
+              got = hashlib.sha256(raw).hexdigest()
+              print("patch bytes=%d sha256=%s" % (len(raw), got))
+              if len(raw) != 3109 or got != PATCH_SHA:
+                  print("::error::内嵌补丁字节不符")
+                  sys.exit(1)
+              os.makedirs("patches", exist_ok=True)
+              with open(PATCH_PATH, "wb") as f:
+                  f.write(raw)
+
+
+          def stage_splice():
+              txt = open(BUILD, encoding="utf-8").read()
+              anchor = "for f in target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch"
+              if txt.count(anchor) != 1:
+                  print("::error::插入锚点数量异常")
+                  sys.exit(1)
+              i = txt.index(anchor)
+              j = txt.rindex("\\n", 0, i) + 1
+              txt = txt[:j] + BLOCK + txt[j:]
+              if txt.count(OLD_LIST) != 1 or txt.count(OLD_CHK) != 1:
+                  print("::error::补丁列表或自检锚点异常")
+                  sys.exit(1)
+              txt = txt.replace(OLD_LIST, NEW_LIST, 1)
+              txt = txt.replace(OLD_CHK, OLD_CHK + NEW_CHK, 1)
+              open(BUILD, "w", encoding="utf-8", newline="\\n").write(txt)
+              raw = open(BUILD, "rb").read()
+              got = hashlib.sha256(raw).hexdigest()
+              print("build.yml size=%d sha256=%s" % (len(raw), got))
+              if len(raw) != BUILD_SIZE or got != BUILD_SHA:
+                  print("::error::拼接结果与本地已校验文件不一致")
+                  sys.exit(1)
+              print("拼接结果与本地已校验文件逐字节一致")
+
+
+          cmd = sys.argv[1]
+          if cmd == "patch":
+              stage_patch()
+          elif cmd == "splice":
+              stage_splice()
+          else:
+              print("::error::未知阶段")
+              sys.exit(1)
+          PYEOF
+          python3 -c "import py_compile; py_compile.compile('/tmp/a948.py', doraise=True); print('script ok')"
+      - name: 写入补丁并校验字节
+        run: |
+          mkdir -p patches
+          python3 /tmp/a948.py patch
+          echo "656b79548db646251108a4c04b176a867ae522229a672e7524fbdd0226440b00  patches/948-net-airoha-bridge-diag.patch" | sha256sum -c -
+      - name: 拼接 build.yml 并校验整文件
+        run: python3 /tmp/a948.py splice
+      - name: 提交并触发编译
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          curl -fsSL --retry 5 --retry-all-errors -o /tmp/apply948.py "https://aka.doubaocdn.com/s/iHxcUhdWzY"
-          echo "310eb789b6b267b30954311b2a307ed6a6afd5fb75424ebf2b7cbf00594732f9  /tmp/apply948.py" | sha256sum -c -
-          python3 /tmp/apply948.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add patches/948-net-airoha-bridge-diag.patch .github/workflows/build.yml
+          git diff --cached --stat
+          git commit -m "v15: 加入 948 桥接诊断补丁（仓库文件形式）" || true
+          git push origin HEAD:main
+          curl -fsS -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -d '{"ref":"main"}' "https://api.github.com/repos/${REPO}/actions/workflows/build.yml/dispatches"
+          echo "run dispatched"
