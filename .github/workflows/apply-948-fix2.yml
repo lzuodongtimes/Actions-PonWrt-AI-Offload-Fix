@@ -1,0 +1,111 @@
+name: apply-948-fix2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apply-948-fix2.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: apply-948
+  cancel-in-progress: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: 生成脚本
+        run: |
+          cat > /tmp/fix948b.py <<'PYEOF'
+          import ast, base64, gzip, hashlib, os, sys
+
+          SRC = ".github/workflows/apply-948-patch.yml"
+          BUILD = ".github/workflows/build.yml"
+          PATCH_SHA = "656b79548db646251108a4c04b176a867ae522229a672e7524fbdd0226440b00"
+          BUILD_SHA = "0e517fdacee8cdf63d12e0db6f41c2fbe8d4e25d51d882d9aa94297ee99ae53a"
+          BUILD_SIZE = 31163
+          PATCH_PATH = "patches/948-net-airoha-bridge-diag.patch"
+          NAMES = ["B64", "BLOCK", "OLD_LIST", "NEW_LIST", "OLD_CHK", "NEW_CHK"]
+
+
+          def grab(src, name):
+              key = name + " = "
+              for line in src.splitlines():
+                  s = line.strip()
+                  if s.startswith(key):
+                      return ast.literal_eval(s[len(key):])
+              print("::error::仓库文件里找不到 %s" % name)
+              sys.exit(1)
+
+
+          def main():
+              src = open(SRC, encoding="utf-8").read()
+              vals = {n: grab(src, n) for n in NAMES}
+              b64 = vals["B64"]
+              print("b64 chars=%d" % len(b64))
+              if len(b64) != 1820:
+                  print("::error::base64 长度异常")
+                  sys.exit(1)
+
+              raw = gzip.decompress(base64.b64decode(b64))
+              got = hashlib.sha256(raw).hexdigest()
+              print("patch bytes=%d sha256=%s" % (len(raw), got))
+              if len(raw) != 3109 or got != PATCH_SHA:
+                  print("::error::补丁字节不符")
+                  sys.exit(1)
+              os.makedirs("patches", exist_ok=True)
+              with open(PATCH_PATH, "wb") as f:
+                  f.write(raw)
+
+              txt = open(BUILD, encoding="utf-8").read()
+              anchor = "for f in target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch"
+              if txt.count(anchor) != 1:
+                  print("::error::插入锚点数量异常")
+                  sys.exit(1)
+              i = txt.index(anchor)
+              j = txt.rfind(chr(10), 0, i) + 1
+              txt = txt[:j] + vals["BLOCK"] + txt[j:]
+              if txt.count(vals["OLD_LIST"]) != 1 or txt.count(vals["OLD_CHK"]) != 1:
+                  print("::error::补丁列表或自检锚点异常")
+                  sys.exit(1)
+              txt = txt.replace(vals["OLD_LIST"], vals["NEW_LIST"], 1)
+              txt = txt.replace(vals["OLD_CHK"], vals["OLD_CHK"] + vals["NEW_CHK"], 1)
+              with open(BUILD, "w", encoding="utf-8") as f:
+                  f.write(txt)
+
+              out = open(BUILD, "rb").read()
+              got = hashlib.sha256(out).hexdigest()
+              print("build.yml size=%d sha256=%s" % (len(out), got))
+              if len(out) != BUILD_SIZE or got != BUILD_SHA:
+                  print("::error::拼接结果与本地已校验文件不一致")
+                  sys.exit(1)
+              print("拼接结果与本地已校验文件逐字节一致")
+
+
+          main()
+          PYEOF
+          python3 -c "import py_compile; py_compile.compile('/tmp/fix948b.py', doraise=True); print('script ok')"
+      - name: 写补丁并拼接 build.yml
+        run: python3 /tmp/fix948b.py
+      - name: 提交并触发编译
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add patches/948-net-airoha-bridge-diag.patch .github/workflows/build.yml
+          git diff --cached --stat
+          git commit -m "v15: 写入 948 补丁并从仓库拷入构建" || true
+          git push origin HEAD:main
+          curl -fsS -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -d '{"ref":"main"}' "https://api.github.com/repos/${REPO}/actions/workflows/build.yml/dispatches"
+          echo "run dispatched"
