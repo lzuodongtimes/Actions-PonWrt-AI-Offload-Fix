@@ -1,0 +1,29 @@
+name: apply-952
+
+on:
+  push:
+    paths:
+      - 'zz-apply-952.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-952
+  cancel-in-progress: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Insert patch 952 into build.yml
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, sys
+
+          B64 = """LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC0xNDQwLDYgKzE0NDAsMTUgQEAKIAkJY2FzZSBGTE9XX0FDVElPTl9DU1VNOgogCQkJYnJlYWs7CiAJCWNhc2UgRkxPV19BQ1RJT05fVkxBTl9QVVNIOgorCQkJLyogbmZ0IHJlcG9ydHMgYSAnVkxBTiBtZXRhZGF0YSBwcmVzZWntIGJ1dCBubyBzZXJ2aWNlIHRhZycKKwkJCSAqIGZsb3cgYXMgYSA4MDIuMVEgUFVTSCB3aXRoIHZpZCAwLiBUaGF0IGlzIHRoZSBwcmlvcml0eS10YWcKKwkJCSAqIHBsYWNlaG9sZGVyLCBub3QgYSByZWFsIHNlcnYiY2UgdGFnOiBwdXNoaW5nIGl0IHdvdWxkIHB1dAorCQkJICogYSBWSUQgMCBoZWFkZXIgb24gZXZlcnkgZnJhbWUgYW5kIHRoZSBQUFBvRSBzZXNzaW9uIG9uIHRoZQorCQkJICogUE9OIHNpZGUgaXMgZHJvcHBlZC4gVHJlYXQgYSB6ZXJvIFZJRCBwdXNoIGasICdubyBWTEFOJy4KKwkJCSAqLworCQkJaWYgKCFhY3QtPnZsYW4udmlkKQorCQkJCWJyZWFrOworCiAJCQlpZiAoZGF0YS52bGFuLm51bSA9PSAyIHx8CiAJCQkgICAgYWN0LT52bGFuLnByb3RvIC
