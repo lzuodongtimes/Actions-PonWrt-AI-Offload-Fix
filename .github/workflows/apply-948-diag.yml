@@ -1,0 +1,121 @@
+name: apply-948-diag
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apply-948-diag.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: apply-948
+  cancel-in-progress: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: 生成脚本
+        run: |
+          cat > /tmp/fix948d.py <<'PYEOF'
+
+          import ast, base64, gzip, hashlib, os, sys
+
+          SRC = ".github/workflows/apply-948-patch.yml"
+          BUILD = ".github/workflows/build.yml"
+          PATCH_SHA = "656b79548db646251108a4c04b176a867ae522229a672e7524fbdd0226440b00"
+          BUILD_SHA = "0e517fdacee8cdf63d12e0db6f41c2fbe8d4e25d51d882d9aa94297ee99ae53a"
+          BUILD_SIZE = 31163
+          PATCH_PATH = "patches/948-net-airoha-bridge-diag.patch"
+          NAMES = ["B64", "BLOCK", "OLD_LIST", "NEW_LIST", "OLD_CHK", "NEW_CHK"]
+
+
+          def grab(src, name):
+              key = name + " = "
+              for line in src.splitlines():
+                  s = line.strip()
+                  if s.startswith(key):
+                      return ast.literal_eval(s[len(key):])
+              print("::error::仓库文件里找不到 %s" % name)
+              sys.exit(1)
+
+
+          def main():
+              src = open(SRC, encoding="utf-8").read()
+              vals = {n: grab(src, n) for n in NAMES}
+              b64 = vals["B64"]
+              print("b64 chars=%d" % len(b64))
+              if len(b64) != 1820:
+                  print("::error::base64 长度异常")
+                  sys.exit(1)
+
+              raw = gzip.decompress(base64.b64decode(b64))
+              got = hashlib.sha256(raw).hexdigest()
+              print("patch bytes=%d sha256=%s" % (len(raw), got))
+              if len(raw) != 3109 or got != PATCH_SHA:
+                  print("::error::补丁字节不符")
+                  sys.exit(1)
+              os.makedirs("patches", exist_ok=True)
+              with open(PATCH_PATH, "wb") as f:
+                  f.write(raw)
+
+              txt = open(BUILD, encoding="utf-8").read()
+              anchor = "for f in target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch"
+              if txt.count(anchor) != 1:
+                  print("::error::插入锚点数量异常")
+                  sys.exit(1)
+              i = txt.index(anchor)
+              j = txt.rfind(chr(10), 0, i) + 1
+              txt = txt[:j] + vals["BLOCK"] + txt[j:]
+              if txt.count(vals["OLD_LIST"]) != 1 or txt.count(vals["OLD_CHK"]) != 1:
+                  print("::error::补丁列表或自检锚点异常")
+                  sys.exit(1)
+              txt = txt.replace(vals["OLD_LIST"], vals["NEW_LIST"], 1)
+              txt = txt.replace(vals["OLD_CHK"], vals["OLD_CHK"] + vals["NEW_CHK"], 1)
+              with open(BUILD, "w", encoding="utf-8") as f:
+                  f.write(txt)
+
+              out = open(BUILD, "rb").read()
+              got = hashlib.sha256(out).hexdigest()
+              print("build.yml size=%d sha256=%s" % (len(out), got))
+              if len(out) != BUILD_SIZE or got != BUILD_SHA:
+                  print("::error::拼接结果与本地已校验文件不一致")
+                  sys.exit(1)
+              print("拼接结果与本地已校验文件逐字节一致")
+
+
+          main()
+          PYEOF
+          python3 /tmp/fix948d.py
+      - name: 诊断推送
+        run: |
+          set +e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          LOG=/tmp/diag.log
+          echo "start $(date -u)" > $LOG
+          git add patches/948-net-airoha-bridge-diag.patch
+          git commit -m "v15: 948 patch file" >> $LOG 2>&1
+          git push origin HEAD:main >> $LOG 2>&1
+          echo "push_patch_on_main rc=$?" >> $LOG
+          git add .github/workflows/build.yml
+          git commit -m "v15: use 948 patch" >> $LOG 2>&1
+          git push origin HEAD:main >> $LOG 2>&1
+          echo "push_buildyml_on_main rc=$?" >> $LOG
+          git push origin HEAD:refs/heads/v15-ci >> $LOG 2>&1
+          echo "push_buildyml_to_branch rc=$?" >> $LOG
+          git reset --hard HEAD~1 >> $LOG 2>&1
+          mkdir -p diag
+          cp $LOG diag/push-error.txt
+          git add diag/push-error.txt
+          git commit -m "diag: push error" >> $LOG 2>&1
+          git push origin HEAD:main >> $LOG 2>&1
+          echo "push_diag rc=$?" >> $LOG
+          tail -n 40 $LOG
