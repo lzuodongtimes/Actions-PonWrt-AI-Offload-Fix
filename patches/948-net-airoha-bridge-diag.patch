@@ -1,0 +1,104 @@
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -11,6 +11,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/rhashtable.h>
++#include <linux/seq_file.h>
+ #include <net/ipv6.h>
+ #include <net/pkt_cls.h>
+ #include <net/route.h>
+@@ -39,6 +40,21 @@
+ module_param(nft_bridge_vlan_swap, int, 0644);
+ MODULE_PARM_DESC(nft_bridge_vlan_swap,
+ 		 "Store the nft VLAN id in network byte order (0 = host order)");
++static int bridge_default_vlan;
++module_param(bridge_default_vlan, int, 0644);
++MODULE_PARM_DESC(bridge_default_vlan,
++		 "Ingress VLAN assumed for nft L2 bridge flows (0 = off)");
++
++static u64 bridge_dbg_setup, bridge_dbg_check, bridge_dbg_l2hit,
++	   bridge_dbg_commit;
++
++void airoha_ppe_bridge_dbg_show(struct seq_file *m)
++{
++	seq_printf(m,
++		   "bridge_dbg: setup=%llu check=%llu l2hit=%llu commit=%llu vlan=%d\n",
++		   bridge_dbg_setup, bridge_dbg_check, bridge_dbg_l2hit,
++		   bridge_dbg_commit, bridge_default_vlan);
++}
+ 
+ /* Serialize airoha_gdm_dev flags, QDMA pointer and PPE CPU port
+  * configuration.
+@@ -1066,6 +1082,7 @@
+ 
+ 	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe.ib1);
+ 	if (airoha_is_7581(ppe->eth) && type == PPE_PKT_TYPE_BRIDGE) {
++		bridge_dbg_commit++;
+ 		/* Preserve the hardware-learned ingress key, including source MAC. */
+ 		hwe.l2b.data = e->data.bridge.data;
+ 		hwe.l2b.ib2 = e->data.bridge.ib2;
+@@ -1151,8 +1168,10 @@
+ 	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+ 	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+ 				   airoha_l2_flow_table_params);
+-	if (e)
++	if (e) {
++		bridge_dbg_l2hit++;
+ 		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
++	}
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -1324,6 +1343,8 @@
+ 	bool nft_bridge = false;
+ 	u16 addr_type = 0;
+ 
++	bridge_dbg_setup++;
++
+ 	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+ 			      airoha_flow_table_params))
+ 		return -EEXIST;
+@@ -1392,6 +1413,10 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (offload_type == PPE_PKT_TYPE_BRIDGE && !data.ingress_vlan &&
++	    bridge_default_vlan)
++		data.ingress_vlan = (u16)bridge_default_vlan;
++
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		switch (act->id) {
+ 		case FLOW_ACTION_MANGLE:
+@@ -1790,6 +1815,8 @@
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+ 	u16 now, diff;
+ 
++	bridge_dbg_check++;
++
+ 	if (hash > ppe_hash_mask)
+ 		return;
+ 
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -218,6 +218,8 @@
+ 			   FIELD_GET(DFT_CPORT_MASK(AIROHA_GDM2_IDX), cport));
+ 	}
+ 
++	airoha_ppe_bridge_dbg_show(m);
++
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_config);
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -865,6 +865,9 @@
+ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+ 				    struct airoha_foe_stats64 *stats);
+ 
++struct seq_file;
++void airoha_ppe_bridge_dbg_show(struct seq_file *m);
++
+ #ifdef CONFIG_DEBUG_FS
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+ #else
