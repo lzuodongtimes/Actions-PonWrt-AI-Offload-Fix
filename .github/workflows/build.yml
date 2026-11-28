@@ -239,12 +239,18 @@ jobs:
           printf '%s' 'LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC0xNDY4LDEyICsxNDY4LDEzIEBACiAJCXJldHVybiBlcnI7CiAJfQogCi0JaWYgKGZsb3dfcnVsZV9tYXRjaF9rZXkocnVsZSwgRkxPV19ESVNTRUNUT1JfS0VZX1BPUlRTKSkgeworCS8qIG5ldGZpbHRlciBmbG93dGFibGUgcnVsZXMgYWx3YXlzIGNhcnJ5IGEgTDQgcG9ydCBrZXkuIFRoZSBQUEVDCisJICogTDIgYnJpZGdlIGVudHJ5IGRvZXMgbm90IG5lZWQgaXQsIHNvIGRvbid0IHJlamVjdCB0aG9zZSBmbG93cy4KKwkgKi8KKwlpZiAoZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfUE9SVFMpICYmCisJICAgIG9mZmxvYWRfdHlwZSAhPSBQUEVfUEtUX1RZUEVfQlJJREdFKSB7CiAJCXN0cnVjdCBmbG93X21hdGNoX3BvcnRzIHBvcnRzOwogCi0JCWlmIChvZmZsb2FkX3R5cGUgPT0gUFBFX1BLVF9UWVBFX0JSSURHRSkKLQkJCXJldHVybiAtRU9QTk9UU1VQUDsKLQogCQlmbG93X3J1bGVfbWF0Y2hfcG9ydHMocnVsZSwgJnBvcnRzKTsKIAkJZGF0YS5zcmNfcG9ydCA9IHBvcnRzLmtleS0+c3JjOwogCQlkYXRhLmRzdF9wb3J0ID0gcG9ydHMua2V5LT5kc3Q7CkBAIC0xNTA0LDggKzE1MDUsOSBAQAogCQlpZiAoYWN0LT5pZCAhPSBGTE9XX0FDVElPTl9NQU5HTEUpCiAJCQljb250aW51ZTsKIAorCQkvKiBFVEggaGVhZGVyIG1hbmdsaW5nIGlzIGhhbmRsZWQgaW4gdGhlIGZpcnN0IHBhc3MgYWJvdmUuICovCiAJCWlmIChvZmZsb2FkX3R5cGUgPT0gUFBFX1BLVF9UWVBFX0JSSURHRSkKLQkJCXJldHVybiAtRU9QTk9UU1VQUDsKKwkJCWNvbnRpbnVlOwogCiAJCXN3aXRjaCAoYWN0LT5tYW5nbGUuaHR5cGUpIHsKIAkJY2FzZSBGTE9XX0FDVF9NQU5HTEVfSERSX1RZUEVfVENQOgo=' \
             | base64 -d > target/linux/airoha/patches-6.18/947-net-airoha-accept-nft-bridge-ports.patch
 
+          # 948（v15）：桥接诊断计数器 + 可指定默认 ingress VLAN。
+          # 补丁文件随仓库分发（patches/948-net-airoha-bridge-diag.patch），这里直接拷进来。
+          cp "${{ github.workspace }}/patches/948-net-airoha-bridge-diag.patch" \
+             target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch
+
           for f in target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch \
                    target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch \
                    target/linux/airoha/patches-6.18/943-net-airoha-napi-complete-done.patch \
                    target/linux/airoha/patches-6.18/944-net-airoha-bridge-ingress-vlan.patch \
                    target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch \
-                   target/linux/airoha/patches-6.18/947-net-airoha-accept-nft-bridge-ports.patch; do
+                   target/linux/airoha/patches-6.18/947-net-airoha-accept-nft-bridge-ports.patch \
+                   target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch; do
             test -s "$f" || { echo "::error::补丁缺失或为空：$f"; exit 1; }
           done
 
@@ -267,6 +273,8 @@ jobs:
                 "nft_bridge_offload" "nft_bridge_debug" "nft_bridge_vlan_swap" "FLOW_ACT_MANGLE_HDR_TYPE_ETH" "flow_action_for_each" "airoha_ppe_flow_dump" "ingress_vlan"
           check target/linux/airoha/patches-6.18/947-net-airoha-accept-nft-bridge-ports.patch \
                 "FLOW_DISSECTOR_KEY_PORTS" "offload_type != PPE_PKT_TYPE_BRIDGE" "ETH header mangling is handled"
+          check target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch \
+                "bridge_default_vlan" "bridge_dbg_check" "bridge_dbg_l2hit" "bridge_dbg_commit" "airoha_ppe_bridge_dbg_show"
 
       - name: Enable PPPoE bridge conntrack and flow offload in fw4
         run: |
