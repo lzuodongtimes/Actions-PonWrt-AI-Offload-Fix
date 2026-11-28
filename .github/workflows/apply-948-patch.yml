@@ -1,0 +1,33 @@
+name: apply-948-patch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apply-948-patch.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: apply-948
+  cancel-in-progress: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: 拉取并执行拼接脚本
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/apply948.py "https://aka.doubaocdn.com/s/iHxcUhdWzY"
+          echo "310eb789b6b267b30954311b2a307ed6a6afd5fb75424ebf2b7cbf00594732f9  /tmp/apply948.py" | sha256sum -c -
+          python3 /tmp/apply948.py
