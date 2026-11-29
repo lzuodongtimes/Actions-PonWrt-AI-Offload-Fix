@@ -1,66 +1,11 @@
-name: apply-952
+name: zz-apply-952 (disabled)
+# Superseded: 952/953/954 are dropped by ci/run_build.py from patches/*.b64.txt.
 on:
   workflow_dispatch: {}
-  push:
-    paths:
-      - 'patches/952.b64.txt'
-      - '.github/workflows/zz-apply-952.yml'
 permissions:
-  contents: write
-concurrency:
-  group: apply-952
-  cancel-in-progress: true
+  contents: read
 jobs:
-  apply:
+  disabled:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Patch build.yml
-        run: |
-          python3 - <<'PY'
-          import base64, hashlib, io, sys
-
-          B64 = io.open("patches/952.b64.txt", encoding="utf-8").read().strip()
-          raw = base64.b64decode(B64)
-          assert hashlib.sha256(raw).hexdigest() == "01e3c099f8a2c89188e9a869c0ab92fe440ffab090157a9173f6d075247392c5"
-
-          P = ".github/workflows/build.yml"
-          s = io.open(P, encoding="utf-8").read()
-          NAME = "952-net-airoha-bridge-zero-vlan.patch"
-          if NAME in s:
-              print("already applied")
-              sys.exit(0)
-
-          lines = s.split("\n")
-          ai = [i for i, l in enumerate(lines) if "for f in target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch" in l]
-          assert len(ai) == 1, ai
-          ai = ai[0]
-          ind = lines[ai][:len(lines[ai]) - len(lines[ai].lstrip())]
-          lines[ai:ai] = [
-              ind + "# 952 (v19): nft reports a bridge flow carrying VLAN metadata but no",
-              ind + "# service tag as an 802.1Q PUSH with vid 0, the priority-tag placeholder.",
-              ind + "# Pushing that stamps a VID 0 header on every frame and the PPPoE session",
-              ind + "# on the PON side gets dropped. Treat a vid 0 PUSH as no VLAN at all.",
-              ind + "printf '%s' '" + B64 + "' \\",
-              ind + "  | base64 -d > target/linux/airoha/patches-6.18/" + NAME,
-              "",
-          ]
-          idx = [i for i, l in enumerate(lines) if "950-net-airoha-nft-bridge-classify.patch; do" in l]
-          assert len(idx) == 1, idx
-          k = idx[0]
-          pref = lines[k].split("950-net-airoha-nft-bridge-classify")[0]
-          lines[k] = lines[k].replace("; do", " \\")
-          lines.insert(k + 1, pref + NAME + "; do")
-          io.open(P, "w", encoding="utf-8").write("\n".join(lines))
-          print("inserted", NAME)
-          PY
-          python3 -c "import yaml; yaml.safe_load(open('.github/workflows/build.yml', encoding='utf-8'))" && echo "YAML OK"
-      - name: Commit
-        run: |
-          git config user.name offload-bot
-          git config user.email offload-bot@users.noreply.github.com
-          git add .github/workflows/build.yml
-          git commit -m "v19: patch 952 - ignore zero-VID VLAN PUSH on nft bridge L2 flows" || true
-          git push
+      - run: echo "disabled; patches are applied by ci/run_build.py"
