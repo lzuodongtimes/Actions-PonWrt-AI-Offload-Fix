@@ -1,25 +1,35 @@
-import base64, hashlib, io, os, subprocess, sys, yaml
+import base64, gzip, hashlib, io, os, subprocess, sys, yaml
 
 CFG = os.environ["CFG"]
 WS = os.environ["GITHUB_WORKSPACE"]
-SHA = "01e3c099f8a2c89188e9a869c0ab92fe440ffab090157a9173f6d075247392c5"
+P = [
+ ("952-net-airoha-bridge-zero-vlan.patch", "952.b64.txt", False,
+  "01e3c099f8a2c89188e9a869c0ab92fe440ffab090157a9173f6d075247392c5"),
+ ("953-net-airoha-nft-vlan-host-order.patch", "953.b64.txt", True,
+  "d1eec287569b8456eb2b2e82f0ba9cd1d5d69f8a9b574925403c2c3181a64480"),
+]
 SUBS = {
-    "matrix.config_name": CFG,
-    "github.workspace": WS,
-    "github.repository": os.environ.get("GITHUB_REPOSITORY", ""),
-    "github.run_number": os.environ.get("GITHUB_RUN_NUMBER", ""),
-    "github.token": os.environ.get("GH_TOKEN", ""),
+ "matrix.config_name": CFG,
+ "github.workspace": WS,
+ "github.repository": os.environ.get("GITHUB_REPOSITORY", ""),
+ "github.run_number": os.environ.get("GITHUB_RUN_NUMBER", ""),
+ "github.token": os.environ.get("GH_TOKEN", ""),
 }
 
-wf = yaml.safe_load(io.open(os.path.join(WS, ".github/workflows/build.yml"), encoding="utf-8"))
-steps = wf["jobs"]["build"]["steps"]
-raw = base64.b64decode(io.open(os.path.join(WS, "patches/952.b64.txt")).read().strip())
-assert hashlib.sha256(raw).hexdigest() == SHA, "952 payload corrupted"
-print("952 payload ok: %d bytes" % len(raw), flush=True)
+def load(fn, gz, sha):
+    raw = base64.b64decode(io.open(os.path.join(WS, "patches", fn)).read())
+    if gz:
+        raw = gzip.decompress(raw)
+    assert hashlib.sha256(raw).hexdigest() == sha, fn + " corrupted"
+    print("%s ok: %d bytes" % (fn, len(raw)), flush=True)
+    return raw
 
-for i, s in enumerate(steps):
+PAY = [load(fn, gz, sha) for _, fn, gz, sha in P]
+
+wf = yaml.safe_load(io.open(os.path.join(WS, ".github/workflows/build.yml"), encoding="utf-8"))
+for i, s in enumerate(wf["jobs"]["build"]["steps"]):
     if i in (0, 14) or "run" not in s:
-        print("-- skip step %d (%s)" % (i, s.get("uses") or s.get("name")), flush=True)
+        print("-- skip step %d" % i, flush=True)
         continue
     txt = s["run"]
     for k, v in SUBS.items():
@@ -39,6 +49,7 @@ for i, s in enumerate(steps):
     if i == 7:
         d = "/tmp/pw/target/linux/airoha/patches-6.18"
         os.makedirs(d, exist_ok=True)
-        io.open(d + "/952-net-airoha-bridge-zero-vlan.patch", "wb").write(raw)
-        print("952 patch dropped into %s" % d, flush=True)
+        for (name, _, _, _), raw in zip(P, PAY):
+            io.open(os.path.join(d, name), "wb").write(raw)
+            print("dropped " + name, flush=True)
 print("ALL STEPS OK", flush=True)
