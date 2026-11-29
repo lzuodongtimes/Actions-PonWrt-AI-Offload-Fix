@@ -7,6 +7,8 @@ P = [
   "01e3c099f8a2c89188e9a869c0ab92fe440ffab090157a9173f6d075247392c5"),
  ("953-net-airoha-nft-vlan-host-order.patch", "953.b64.txt", True,
   "d1eec287569b8456eb2b2e82f0ba9cd1d5d69f8a9b574925403c2c3181a64480"),
+ ("954-net-airoha-bridge-lan-no-tag.patch", "954.b64.txt", True,
+  "8d964675c68406930d478acdc88400539327f9191d30dd907d8f397f2f0ad1c9"),
 ]
 SUBS = {
  "matrix.config_name": CFG,
