@@ -1,0 +1,43 @@
+name: probe (one-shot)
+on:
+  push:
+    paths:
+      - '.github/workflows/probe.yml'
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Probe merge locally and record diagnostics
+        run: |
+          {
+            echo "== git"; git log --oneline -3
+            echo "== wf list"; ls -l .github/workflows/
+            echo "== markers"; grep -n "Checkout config repo" .github/workflows/build.yml | head -2; grep -n "^  release:" .github/workflows/build.yml | head -2
+            echo "== python"; python3 -V
+            echo "== yaml"; python3 -c "import yaml;print('yaml ok')" 2>&1 | tail -1
+            echo "== extract"
+            python3 - <<'X'
+          import io
+          s = io.open('.github/workflows/tmp-merge.yml', encoding='utf-8').read()
+          b = s.split("<<'PYX'", 1)[1].split("          PYX", 1)[0]
+          lines = [l[10:] if l.startswith('          ') else l for l in b.split('\n')]
+          io.open('/tmp/merge.py', 'w', encoding='utf-8').write('\n'.join(lines))
+          print('extracted', len(lines), 'lines')
+          X
+            echo "== run merge"
+            GITHUB_WORKSPACE=$(pwd) python3 /tmp/merge.py 2>&1 | tail -30
+            echo "== status"; git status --short
+            echo "== size"; wc -c .github/workflows/build.yml
+          } > PROBE.txt 2>&1
+      - name: Push probe result
+        run: |
+          git config user.name offload-bot
+          git config user.email offload-bot@users.noreply.github.com
+          git add -A
+          git commit -m "probe result" || true
+          git push origin HEAD:main
