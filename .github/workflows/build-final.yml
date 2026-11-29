@@ -1,0 +1,61 @@
+name: PonWrt final (L2B bridge HW offload, mode B)
+on:
+  workflow_dispatch: {}
+  push:
+    paths:
+      - '.github/workflows/build-final.yml'
+      - 'ci/run_build.py'
+      - 'patches/*.b64.txt'
+permissions:
+  contents: write
+concurrency:
+  group: ponwrt-final
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cfg: [an7581, an7583]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.cfg }}
+        env:
+          CFG: ${{ matrix.cfg }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/run_build.py
+      - name: Verify build outputs
+        run: |
+          ls -la release-files/${{ matrix.cfg }}/
+          n=$(find release-files/${{ matrix.cfg }} -name "*sysupgrade*.itb" | wc -l)
+          echo "sysupgrade.itb=$n"
+          [ "$n" -ge 1 ] || { echo "::error::missing sysupgrade itb"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fw-${{ matrix.cfg }}
+          path: release-files/${{ matrix.cfg }}/*
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: rel
+          merge-multiple: true
+      - name: Check every target produced firmware
+        run: |
+          for c in an7581 an7583; do
+            find rel -name "*${c}*sysupgrade*.itb" | grep -q . || { echo "::error::$c missing"; exit 1; }
+          done
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ponwrt-final-v${{ github.run_number }}
+          name: PonWrt final (L2B bridge HW offload) #${{ github.run_number }}
+          body: |
+            Final, reproducible build.
+            Patch chain: 947-951 written by .github/workflows/build.yml, 952/953/954 dropped from patches/*.b64.txt by ci/run_build.py, every payload sha256-verified.
+            Runtime config (persisted in /etc/rc.local on the device): bridge_tag_ingress=0, bridge_lan_no_tag=0, nft_bridge_offload=1, bridge_ingress_etype=34916.
+          files: rel/*
+          fail-on-unmatched-files: true
