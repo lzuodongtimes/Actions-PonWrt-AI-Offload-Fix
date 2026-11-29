@@ -1,46 +1,11 @@
-name: v19-952
+name: legacy v19 pipeline (disabled)
+# Superseded by build-final.yml, which reproduces the verified v20 image.
 on:
-  push:
-    paths:
-      - '.github/workflows/v19-build.yml'
-      - 'ci/run_build.py'
-      - 'patches/952.b64.txt'
   workflow_dispatch: {}
 permissions:
-  contents: write
-concurrency:
-  group: v19-build
-  cancel-in-progress: true
+  contents: read
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        cfg: [an7581, an7583]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build ${{ matrix.cfg }}
-        env:
-          CFG: ${{ matrix.cfg }}
-          GH_TOKEN: ${{ github.token }}
-        run: python3 ci/run_build.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fw-${{ matrix.cfg }}
-          path: release-files/${{ matrix.cfg }}/*
-          if-no-files-found: error
-  release:
-    needs: build
+  disabled:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: rel
-          merge-multiple: true
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v19-${{ github.run_number }}
-          name: PonWrt v19 952
-          body: bridge L2 offload - ignore zero-VID VLAN push
-          files: rel/*
+      - run: echo "This legacy pipeline is disabled. Use build-final.yml."
