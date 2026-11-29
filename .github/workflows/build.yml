@@ -1,658 +1,132 @@
-name: Build PonWrt for All Supported Hardware (flow-offload fix)
-
+name: PonWrt final (L2B bridge HW offload, mode B)
 on:
   workflow_dispatch: {}
   push:
-    branches: [main]
     paths:
       - '.github/workflows/build.yml'
-  schedule:
-    - cron: '0 */6 * * *'
-
-concurrency:
-  group: ponwrt-all-offload
-  cancel-in-progress: false
-
 permissions:
   contents: write
-
+concurrency:
+  group: ponwrt-final
+  cancel-in-progress: false
 jobs:
-  check-upstream:
-    runs-on: ubuntu-24.04
-    outputs:
-      should_build: ${{ steps.check.outputs.should_build }}
-      configs: ${{ steps.check.outputs.configs }}
-      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
-    steps:
-      - name: Check pbs05/ponwrt updates and scan configs
-        id: check
-        run: |
-          UPSTREAM_SHA=$(git ls-remote https://github.com/pbs05/ponwrt.git HEAD | awk '{print $1}')
-          echo "Latest pbs05/ponwrt HEAD: $UPSTREAM_SHA"
-          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
-
-          # 注意：release list 只返回列表级字段，取不到 body；必须用 API 逐条读 release 正文
-          LAST_SHA=$(gh api --paginate "repos/${{ github.repository }}/releases?per_page=30" \
-            --jq '.[] | select(.tag_name | startswith("ponwrt-offload-")) | .body' 2>/dev/null \
-            | grep -oE 'upstream_sha:[[:space:]]*[0-9a-f]{40}' | head -n1 | awk '{print $2}' || true)
-          echo "Last built upstream SHA: ${LAST_SHA:-none}"
-
-          # 手动触发、push 触发和上游有更新时才编；定时任务只在有变化时编
-          if [ "${{ github.event_name }}" != "schedule" ] || [ -z "$LAST_SHA" ] || [ "$UPSTREAM_SHA" != "$LAST_SHA" ]; then
-            SHOULD_BUILD="true"
-          else
-            SHOULD_BUILD="false"
-          fi
-          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
-
-          if [ "$SHOULD_BUILD" = "true" ]; then
-            git clone --depth=1 https://github.com/pbs05/ponwrt.git /tmp/check-ponwrt
-            # 只编 an7581 / an7583 两个整机配置；
-            # release.config 只是几个包的追加片段，没有 CONFIG_TARGET_*，
-            # 单独编会退到默认 mediatek/filogic 目标，内核 kconfig 交互提问直接失败
-            ALLOWED="an7581 an7583"
-            KEEP=""
-            for c in $ALLOWED; do
-              f="/tmp/check-ponwrt/configs/$c.config"
-              if [ -f "$f" ] && grep -q "^CONFIG_TARGET_air" "$f"; then
-                KEEP="$KEEP $c"
-              fi
-            done
-            CONFIG_LIST=$(echo $KEEP | tr ' ' '\n' | jq -R -s -c 'split("\n") | map(select(length > 0))')
-            rm -rf /tmp/check-ponwrt
-            echo "Detected configs: $CONFIG_LIST"
-            echo "configs=$CONFIG_LIST" >> "$GITHUB_OUTPUT"
-          else
-            echo "No upstream changes detected. Skipping firmware build."
-            echo "configs=[]" >> "$GITHUB_OUTPUT"
-          fi
-        env:
-          GH_TOKEN: ${{ github.token }}
-
   build:
-    needs: check-upstream
-    if: ${{ needs.check-upstream.outputs.should_build == 'true' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        config_name: ${{ fromJson(needs.check-upstream.outputs.configs) }}
+        cfg: [an7581, an7583]
     steps:
-      - name: Checkout config repo
-        uses: actions/checkout@v4
-
-      - name: Free up disk space before build
-        run: |
-          # 只删 runner 预装的、编译用不到的组件，不动编译工具链
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost /opt/pipx /usr/share/swift /usr/share/miniconda \
-            /root/.cache /tmp/* /var/tmp/* || true
-          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
-          docker system prune -af --volumes || true
-          df -h / /mnt 2>/dev/null || df -h
-
-          FREE_GB=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
-          echo "Free on /: ${FREE_GB}G"
-          if [ "${FREE_GB:-0}" -lt 20 ]; then
-            echo "::warning::磁盘可用空间不足 20G，再清一轮"
-            sudo rm -rf /usr/local/go /usr/local/.ghcup /opt/microsoft /usr/local/share/powershell || true
-            sudo rm -rf /tmp/* /var/tmp/* || true
-            sudo apt-get clean
-            df -h /
-          fi
-
-      - name: Install build dependencies
-        run: |
-          # runner 镜像里预置了 packages.microsoft.com / azure-cli 源，
-          # 这些源在部分出口 IP 上返回 403 且没有签名，会让整个 apt-get update 以 100 退出。
-          # 固件编译完全用不到 .NET / Azure，先把这些源摘掉再更新。
-          sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \
-            \( -name '*microsoft*' -o -name '*azure*' -o -name '*prod*' -o -name '*dotnet*' \) \
-            -print -delete 2>/dev/null || true
-          sudo find /etc/apt/trusted.gpg.d -maxdepth 1 -type f -name '*microsoft*' -print -delete 2>/dev/null || true
-
-          if ! sudo apt-get update -o Acquire::Retries=3; then
-            echo "::warning::apt-get update 失败，改为只用 Ubuntu 官方源重试"
-            ls -l /etc/apt/sources.list.d/ || true
-            sudo apt-get update -o Acquire::Retries=3 \
-              -o Dir::Etc::sourceparts="-" \
-              -o Dir::Etc::sourcelist="/etc/apt/sources.list.d/ubuntu.sources" \
-              || sudo apt-get update -o Acquire::Retries=3 \
-                   -o Dir::Etc::sourceparts="-" \
-                   -o Dir::Etc::sourcelist="/etc/apt/sources.list"
-          fi
-
-          sudo apt-get install -y build-essential bzip2 ccache clang cmake cpio curl \
-            device-tree-compiler flex g++ gawk gcc-multilib g++-multilib gettext git \
-            libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget jq
-          sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
-
-      - name: Clone pbs05/ponwrt and Aurora theme
-        run: |
-          # 保留 .git：version.mk 依赖 git describe 生成版本号，删掉会让 base-files 变成 xxx-unknown
-          git clone --depth=1 https://github.com/pbs05/ponwrt.git /tmp/pw
-          git -C /tmp/pw tag -f v0.0.0-build 2>/dev/null || true
-          git -C /tmp/pw describe --tags --always
-
-          # luci-theme-aurora：仓库内已带编译好的静态资源，直接当本地 package 用，无需 npm 构建
-          git clone --depth=1 https://github.com/eamonxg/luci-theme-aurora.git /tmp/pw/package/luci-theme-aurora
-          rm -rf /tmp/pw/package/luci-theme-aurora/.git
-
-      - name: Restore upstream fraglist-GRO default (drop fork's revert patch)
-        run: |
-          cd /tmp/pw
-          # 默认值来源：
-          #   target/linux/generic/hack-6.18/600-net-enable-fraglist-GRO-by-default.patch
-          #     —— OpenWrt 上游补丁，让 NETIF_F_GRO_FRAGLIST 默认开启
-          #   target/linux/airoha/patches-6.18/980-revert-fraglist-gro-by-default.patch
-          #     —— pbs05 为 airoha 额外加的补丁，又把它翻回默认关闭
-          #   后者存在的原因（补丁说明）：fraglist GRO 会把同流 UDP 合并成超大 skb，
-          #   路由式 IPTV 组播转发在 ipmr_prepare_xmit() 里因 DF 位 + 超出口 MTU 被丢弃
-          #   （OpenWrt #25713 / #18214），单播转发不受影响。
-          #   本机是纯二层桥（lan1 <-> pon0），二层组播走 igmp snooping 不进 ipmr，
-          #   但 GRO fraglist 关闭会让桥接每包开销上升，实测吞吐 1150 -> 900 Mbps。
-          #   故仅删除该 fork 补丁，恢复上游默认，不新增任何自造代码。
-          GEN=target/linux/generic/hack-6.18/600-net-enable-fraglist-GRO-by-default.patch
-          REV=target/linux/airoha/patches-6.18/980-revert-fraglist-gro-by-default.patch
-          if [ ! -f "$GEN" ]; then
-            echo "::error::上游的 fraglist-GRO 默认开启补丁不存在：$GEN"
-            exit 1
-          fi
-          if [ ! -f "$REV" ]; then
-            echo "::error::pbs05 的 980 补丁不在了（可能已改名或已被上游移除），请复核后再决定是否继续"
-            exit 1
-          fi
-          rm -f "$REV"
-          echo "已移除 $REV"
-          echo "保留 $GEN"
-          ls target/linux/airoha/patches-6.18/ | grep -c . | sed 's/^/剩余 airoha 补丁数：/'
-
-      - name: Export XG-040G-MD preloader/bl31 ARTIFACTS
-        run: |
-          cd /tmp/pw
-          # 源码里 Device/nokia_xg-040g-md-ubi-images 没有声明 ARTIFACTS，
-          # 所以 md 产物目录只有 sysupgrade.itb / recovery.itb，没有 preloader.bin 和 bl31-uboot.fip。
-          # 这里补三条声明，让 md 也能产出这两个刷写/救砖用的文件。
-          # 对应的构建规则源码里已有（Build/an7581-preloader、Build/an7581-bl31-uboot，
-          # 走 U-Boot/an7581_nokia_xg-040g-md），不新增任何包。
-          python3 - <<'PY'
-          p = "target/linux/airoha/image/an7581.mk"
-          src = open(p, encoding="utf-8").read()
-          mark = "ARTIFACT/preloader.bin := an7581-preloader nokia_xg-040g-md"
-          if mark in src:
-              print("md ARTIFACTS 已存在，跳过")
-          else:
-              head = "define Device/nokia_xg-040g-md-ubi-images\n"
-              i = src.find(head)
-              assert i >= 0, "找不到 md 设备块，an7581.mk 结构可能变了"
-              j = src.find("\nendef", i)
-              assert j >= 0, "md 设备块缺少 endef"
-              add = ("\n  " + mark +
-                     "\n  ARTIFACT/bl31-uboot.fip := an7581-bl31-uboot nokia_xg-040g-md" +
-                     "\n  ARTIFACTS := preloader.bin bl31-uboot.fip")
-              src = src[:j] + add + src[j:]
-              open(p, "w", encoding="utf-8").write(src)
-              print("md ARTIFACTS 已注入")
-          PY
-          grep -A20 "^define Device/nokia_xg-040g-md-ubi-images" target/linux/airoha/image/an7581.mk | grep -E "ARTIFACT"
-          grep -q "ARTIFACTS := preloader.bin bl31-uboot.fip" target/linux/airoha/image/an7581.mk || {
-            echo "::error::md ARTIFACTS 注入后未生效"; exit 1;
-          }
-
-      - name: Write offload patches from the pinned workflow revision
-        run: |
-          cd /tmp/pw
-          # 这五个补丁原来是以 base64 内嵌在上一个版本的 workflow 里的。
-          # 直接重抄一遍有抄错的风险，所以按固定提交把原文取回来、解出补丁文件，
-          # 解出来的字节与那次编译时完全一致。
-          python3 - <<'PY'
-          import base64, urllib.request, os
-
-          URL = ("https://raw.githubusercontent.com/lzuodongtimes/Actions-PonWrt-AI-Offload-Fix/"
-                 "9bfee2e48a4738dcc52fcd089be1da8cf91d2b12/.github/workflows/build.yml")
-          txt = urllib.request.urlopen(URL, timeout=60).read().decode("utf-8")
-
-          written = 0
-          for line in txt.splitlines():
-              if "| base64 -d >" not in line:
-                  continue
-              left, path = line.split("| base64 -d >", 1)
-              path = path.strip()
-              if not path.startswith("target/linux/"):
-                  continue
-              b64 = left.split('"')[1]
-              data = base64.b64decode(b64)
-              assert len(data) > 500, path
-              d = os.path.dirname(path)
-              if d:
-                  os.makedirs(d, exist_ok=True)
-              with open(path, "wb") as f:
-                  f.write(data)
-              written += 1
-              print("wrote %-70s %6d bytes" % (path, len(data)))
-          assert written >= 5, "补丁数量不对：%d" % written
-          PY
-
-          # 947：nft 的桥接流一定带 L4 端口键，驱动原来把这种流直接 -EOPNOTSUPP；
-          # 桥接流的 ETH mangle 在第二遍 action 循环里也会被拒。两处一起放开，
-          # 否则驱动虽然打印了规则，却一条都没真正落到 PPE。
-          printf '%s' 'LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC0xNDY4LDEyICsxNDY4LDEzIEBACiAJCXJldHVybiBlcnI7CiAJfQogCi0JaWYgKGZsb3dfcnVsZV9tYXRjaF9rZXkocnVsZSwgRkxPV19ESVNTRUNUT1JfS0VZX1BPUlRTKSkgeworCS8qIG5ldGZpbHRlciBmbG93dGFibGUgcnVsZXMgYWx3YXlzIGNhcnJ5IGEgTDQgcG9ydCBrZXkuIFRoZSBQUEVDCisJICogTDIgYnJpZGdlIGVudHJ5IGRvZXMgbm90IG5lZWQgaXQsIHNvIGRvbid0IHJlamVjdCB0aG9zZSBmbG93cy4KKwkgKi8KKwlpZiAoZmxvd19ydWxlX21hdGNoX2tleShydWxlLCBGTE9XX0RJU1NFQ1RPUl9LRVlfUE9SVFMpICYmCisJICAgIG9mZmxvYWRfdHlwZSAhPSBQUEVfUEtUX1RZUEVfQlJJREdFKSB7CiAJCXN0cnVjdCBmbG93X21hdGNoX3BvcnRzIHBvcnRzOwogCi0JCWlmIChvZmZsb2FkX3R5cGUgPT0gUFBFX1BLVF9UWVBFX0JSSURHRSkKLQkJCXJldHVybiAtRU9QTk9UU1VQUDsKLQogCQlmbG93X3J1bGVfbWF0Y2hfcG9ydHMocnVsZSwgJnBvcnRzKTsKIAkJZGF0YS5zcmNfcG9ydCA9IHBvcnRzLmtleS0+c3JjOwogCQlkYXRhLmRzdF9wb3J0ID0gcG9ydHMua2V5LT5kc3Q7CkBAIC0xNTA0LDggKzE1MDUsOSBAQAogCQlpZiAoYWN0LT5pZCAhPSBGTE9XX0FDVElPTl9NQU5HTEUpCiAJCQljb250aW51ZTsKIAorCQkvKiBFVEggaGVhZGVyIG1hbmdsaW5nIGlzIGhhbmRsZWQgaW4gdGhlIGZpcnN0IHBhc3MgYWJvdmUuICovCiAJCWlmIChvZmZsb2FkX3R5cGUgPT0gUFBFX1BLVF9UWVBFX0JSSURHRSkKLQkJCXJldHVybiAtRU9QTk9UU1VQUDsKKwkJCWNvbnRpbnVlOwogCiAJCXN3aXRjaCAoYWN0LT5tYW5nbGUuaHR5cGUpIHsKIAkJY2FzZSBGTE9XX0FDVF9NQU5HTEVfSERSX1RZUEVfVENQOgo=' \
-            | base64 -d > target/linux/airoha/patches-6.18/947-net-airoha-accept-nft-bridge-ports.patch
-
-          # 948（v15）：桥接诊断计数器 + 可指定默认 ingress VLAN（默认 0，运行时 echo 3130 打开）。
-          # 与 947 一样 base64 内嵌，仓库里不再需要 patches/ 目录，避免文件丢失导致编译中断。
-          printf '%s' 'LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC0xMSw2ICsxMSw3IEBACiAjaW5jbHVkZSA8bGludXgvb2ZfcGxhdGZvcm0uaD4KICNpbmNsdWRlIDxsaW51eC9wbGF0Zm9ybV9kZXZpY2UuaD4KICNpbmNsdWRlIDxsaW51eC9yaGFzaHRhYmxlLmg+CisjaW5jbHVkZSA8bGludXgvc2VxX2ZpbGUuaD4KICNpbmNsdWRlIDxuZXQvaXB2Ni5oPgogI2luY2x1ZGUgPG5ldC9wa3RfY2xzLmg+CiAjaW5jbHVkZSA8bmV0L3JvdXRlLmg+CkBAIC0zOSw2ICs0MCwyMSBAQAogbW9kdWxlX3BhcmFtKG5mdF9icmlkZ2Vfdmxhbl9zd2FwLCBpbnQsIDA2NDQpOwogTU9EVUxFX1BBUk1fREVTQyhuZnRfYnJpZGdlX3ZsYW5fc3dhcCwKIAkJICJTdG9yZSB0aGUgbmZ0IFZMQU4gaWQgaW4gbmV0d29yayBieXRlIG9yZGVyICgwID0gaG9zdCBvcmRlcikiKTsKK3N0YXRpYyBpbnQgYnJpZGdlX2RlZmF1bHRfdmxhbjsKK21vZHVsZV9wYXJhbShicmlkZ2VfZGVmYXVsdF92bGFuLCBpbnQsIDA2NDQpOworTU9EVUxFX1BBUk1fREVTQyhicmlkZ2VfZGVmYXVsdF92bGFuLAorCQkgIkluZ3Jlc3MgVkxBTiBhc3N1bWVkIGZvciBuZnQgTDIgYnJpZGdlIGZsb3dzICgwID0gb2ZmKSIpOworCitzdGF0aWMgdTY0IGJyaWRnZV9kYmdfc2V0dXAsIGJyaWRnZV9kYmdfY2hlY2ssIGJyaWRnZV9kYmdfbDJoaXQsCisJICAgYnJpZGdlX2RiZ19jb21taXQ7CisKK3ZvaWQgYWlyb2hhX3BwZV9icmlkZ2VfZGJnX3Nob3coc3RydWN0IHNlcV9maWxlICptKQoreworCXNlcV9wcmludGYobSwKKwkJICAgImJyaWRnZV9kYmc6IHNldHVwPSVsbHUgY2hlY2s9JWxsdSBsMmhpdD0lbGx1IGNvbW1pdD0lbGx1IHZsYW49JWRcbiIsCisJCSAgIGJyaWRnZV9kYmdfc2V0dXAsIGJyaWRnZV9kYmdfY2hlY2ssIGJyaWRnZV9kYmdfbDJoaXQsCisJCSAgIGJyaWRnZV9kYmdfY29tbWl0LCBicmlkZ2VfZGVmYXVsdF92bGFuKTsKK30KIAogLyogU2VyaWFsaXplIGFpcm9oYV9nZG1fZGV2IGZsYWdzLCBRRE1BIHBvaW50ZXIgYW5kIFBQRSBDUFUgcG9ydAogICogY29uZmlndXJhdGlvbi4KQEAgLTEwNjYsNiArMTA4Miw3IEBACiAKIAl0eXBlID0gRklFTERfR0VUKEFJUk9IQV9GT0VfSUIxX0JJTkRfUEFDS0VUX1RZUEUsIGh3ZS5pYjEpOwogCWlmIChhaXJvaGFfaXNfNzU4MShwcGUtPmV0aCkgJiYgdHlwZSA9PSBQUEVfUEtUX1RZUEVfQlJJREdFKSB7CisJCWJyaWRnZV9kYmdfY29tbWl0Kys7CiAJCS8qIFByZXNlcnZlIHRoZSBoYXJkd2FyZS1sZWFybmVkIGluZ3Jlc3Mga2V5LCBpbmNsdWRpbmcgc291cmNlIE1BQy4gKi8KIAkJaHdlLmwyYi5kYXRhID0gZS0+ZGF0YS5icmlkZ2UuZGF0YTsKIAkJaHdlLmwyYi5pYjIgPSBlLT5kYXRhLmJyaWRnZS5pYjI7CkBAIC0xMTUxLDggKzExNjgsMTAgQEAKIAlhaXJvaGFfcHBlX2ZvZV9zZXRfYnJpZGdlX2FkZHJzKCZiciwgZXRoX2hkcihza2IpKTsKIAllID0gcmhhc2h0YWJsZV9sb29rdXBfZmFzdCgmcHBlLT5sMl9mbG93cywgJmJyLAogCQkJCSAgIGFpcm9oYV9sMl9mbG93X3RhYmxlX3BhcmFtcyk7Ci0JaWYgKGUpCisJaWYgKGUpIHsKKwkJYnJpZGdlX2RiZ19sMmhpdCsrOwogCQlhaXJvaGFfcHBlX2ZvZV9jb21taXRfc3ViZmxvd19lbnRyeShwcGUsIGUsIGhhc2gsIHJ4X3dsYW4pOworCX0KIHVubG9jazoKIAlzcGluX3VubG9ja19iaCgmcHBlX2xvY2spOwogfQpAQCAtMTMyNCw2ICsxMzQzLDggQEAKIAlib29sIG5mdF9icmlkZ2UgPSBmYWxzZTsKIAl1MTYgYWRkcl90eXBlID0gMDsKIAorCWJyaWRnZV9kYmdfc2V0dXArKzsKKwogCWlmIChyaGFzaHRhYmxlX2xvb2t1cCgmZXRoLT5mbG93X3RhYmxlLCAmZi0+Y29va2llLAogCQkJICAgICAgYWlyb2hhX2Zsb3dfdGFibGVfcGFyYW1zKSkKIAkJcmV0dXJuIC1FRVhJU1Q7CkBAIC0xMzkyLDYgKzE0MTMsMTAgQEAKIAkJcmV0dXJuIC1FT1BOT1RTVVBQOwogCX0KIAorCWlmIChvZmZsb2FkX3R5cGUgPT0gUFBFX1BLVF9UWVBFX0JSSURHRSAmJiAhZGF0YS5pbmdyZXNzX3ZsYW4gJiYKKwkgICAgYnJpZGdlX2RlZmF1bHRfdmxhbikKKwkJZGF0YS5pbmdyZXNzX3ZsYW4gPSAodTE2KWJyaWRnZV9kZWZhdWx0X3ZsYW47CisKIAlmbG93X2FjdGlvbl9mb3JfZWFjaChpLCBhY3QsICZydWxlLT5hY3Rpb24pIHsKIAkJc3dpdGNoIChhY3QtPmlkKSB7CiAJCWNhc2UgRkxPV19BQ1RJT05fTUFOR0xFOgpAQCAtMTc5MCw2ICsxODE1LDggQEAKIAl1MzIgcHBlX2hhc2hfbWFzayA9IGFpcm9oYV9wcGVfZ2V0X3RvdGFsX251bV9lbnRyaWVzKHBwZSkgLSAxOwogCXUxNiBub3csIGRpZmY7CiAKKwlicmlkZ2VfZGJnX2NoZWNrKys7CisKIAlpZiAoaGFzaCA+IHBwZV9oYXNoX21hc2spCiAJCXJldHVybjsKIAotLS0gYS9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZV9kZWJ1Z2ZzLmMKKysrIGIvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGVfZGVidWdmcy5jCkBAIC0yMTgsNiArMjE4LDggQEAKIAkJCSAgIEZJRUxEX0dFVChERlRfQ1BPUlRfTUFTSyhBSVJPSEFfR0RNMl9JRFgpLCBjcG9ydCkpOwogCX0KIAorCWFpcm9oYV9wcGVfYnJpZGdlX2RiZ19zaG93KG0pOworCiAJcmV0dXJuIDA7CiB9CiBERUZJTkVfU0hPV19BVFRSSUJVVEUoYWlyb2hhX3BwZV9kZWJ1Z2ZzX2NvbmZpZyk7Ci0tLSBhL2RyaXZlcnMvbmV0L2V0aGVybmV0L2Fpcm9oYS9haXJvaGFfZXRoLmgKKysrIGIvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9ldGguaApAQCAtODY1LDYgKzg2NSw5IEBACiB2b2lkIGFpcm9oYV9wcGVfZm9lX2VudHJ5X2dldF9zdGF0cyhzdHJ1Y3QgYWlyb2hhX3BwZSAqcHBlLCB1MzIgaGFzaCwKIAkJCQkgICAgc3RydWN0IGFpcm9oYV9mb2Vfc3RhdHM2NCAqc3RhdHMpOwogCitzdHJ1Y3Qgc2VxX2ZpbGU7Cit2b2lkIGFpcm9oYV9wcGVfYnJpZGdlX2RiZ19zaG93KHN0cnVjdCBzZXFfZmlsZSAqbSk7CisKICNpZmRlZiBDT05GSUdfREVCVUdfRlMKIGludCBhaXJvaGFfcHBlX2RlYnVnZnNfaW5pdChzdHJ1Y3QgYWlyb2hhX3BwZSAqcHBlKTsKICNlbHNlCg==' \
-            | base64 -d > target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch
-
-          # 949（v16）：把桥接补全链的每一道关分开计数，并带出 errno 与 hash/mask。
-          # 只加计数与限频 printk，不改任何转发逻辑。
-          printf '%s' 'LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC00Nyw2ICs0NywxMCBAQAogCiBzdGF0aWMgdTY0IGJyaWRnZV9kYmdfc2V0dXAsIGJyaWRnZV9kYmdfY2hlY2ssIGJyaWRnZV9kYmdfbDJoaXQsCiAJICAgYnJpZGdlX2RiZ19jb21taXQ7CitzdGF0aWMgdTY0IGJyaWRnZV9kYmdfZ3RfbWFzaywgYnJpZGdlX2RiZ19yYXRlLCBicmlkZ2VfZGJnX3Byb2NlZWQ7CitzdGF0aWMgdTY0IGJyaWRnZV9kYmdfYmluZCwgYnJpZGdlX2RiZ19ub3RicmlkZ2UsIGJyaWRnZV9kYmdfbDJtaXNzOworc3RhdGljIHU2NCBicmlkZ2VfZGJnX3ByZXBfZXJyLCBicmlkZ2VfZGJnX3N0b3JlX29rLCBicmlkZ2VfZGJnX3N0b3JlX2VycjsKK3N0YXRpYyB1NjQgYnJpZGdlX2RiZ19zYW1wbGVzOwogCiB2b2lkIGFpcm9oYV9wcGVfYnJpZGdlX2RiZ19zaG93KHN0cnVjdCBzZXFfZmlsZSAqbSkKIHsKQEAgLTU0LDYgKzU4LDEyIEBACiAJCSAgICJicmlkZ2VfZGJnOiBzZXR1cD0lbGx1IGNoZWNrPSVsbHUgbDJoaXQ9JWxsdSBjb21taXQ9JWxsdSB2bGFuPSVkXG4iLAogCQkgICBicmlkZ2VfZGJnX3NldHVwLCBicmlkZ2VfZGJnX2NoZWNrLCBicmlkZ2VfZGJnX2wyaGl0LAogCQkgICBicmlkZ2VfZGJnX2NvbW1pdCwgYnJpZGdlX2RlZmF1bHRfdmxhbik7CisJc2VxX3ByaW50ZihtLAorCQkgICAiYnJpZGdlX2RiZzI6IGd0X21hc2s9JWxsdSByYXRlPSVsbHUgcHJvY2VlZD0lbGx1IGJpbmQ9JWxsdSBub3RicmlkZ2U9JWxsdSBsMm1pc3M9JWxsdSBwcmVwX2Vycj0lbGx1IHN0b3JlX29rPSVsbHUgc3RvcmVfZXJyPSVsbHVcbiIsCisJCSAgIGJyaWRnZV9kYmdfZ3RfbWFzaywgYnJpZGdlX2RiZ19yYXRlLCBicmlkZ2VfZGJnX3Byb2NlZWQsCisJCSAgIGJyaWRnZV9kYmdfYmluZCwgYnJpZGdlX2RiZ19ub3RicmlkZ2UsIGJyaWRnZV9kYmdfbDJtaXNzLAorCQkgICBicmlkZ2VfZGJnX3ByZXBfZXJyLCBicmlkZ2VfZGJnX3N0b3JlX29rLAorCQkgICBicmlkZ2VfZGJnX3N0b3JlX2Vycik7CiB9CiAKIC8qIFNlcmlhbGl6ZSBhaXJvaGFfZ2RtX2RldiBmbGFncywgUURNQSBwb2ludGVyIGFuZCBQUEUgQ1BVIHBvcnQKQEAgLTExMzMsMTQgKzExNDMsMTggQEAKIAkJZ290byB1bmxvY2s7CiAKIAlzdGF0ZSA9IEZJRUxEX0dFVChBSVJPSEFfRk9FX0lCMV9CSU5EX1NUQVRFLCBod2UtPmliMSk7Ci0JaWYgKHN0YXRlID09IEFJUk9IQV9GT0VfU1RBVEVfQklORCkKKwlpZiAoc3RhdGUgPT0gQUlST0hBX0ZPRV9TVEFURV9CSU5EKSB7CisJCWJyaWRnZV9kYmdfYmluZCsrOwogCQlnb3RvIHVubG9jazsKKwl9CiAKIAkvKiBOYXRpdmUgTDJCIHVzZXMgaXRzIGxlYXJuZWQga2V5LCBub3QgYW4gSVB2NC9MNCBzb2Z0d2FyZSBoYXNoIGJ1Y2tldC4gKi8KIAlpZiAoYWlyb2hhX2lzXzc1ODEocHBlLT5ldGgpICYmCiAJICAgIEZJRUxEX0dFVChBSVJPSEFfRk9FX0lCMV9CSU5EX1BBQ0tFVF9UWVBFLCBod2UtPmliMSkgPT0KIAkgICAgUFBFX1BLVF9UWVBFX0JSSURHRSkKIAkJZ290byBsMl9sb29rdXA7CisKKwlicmlkZ2VfZGJnX25vdGJyaWRnZSsrOwogCiAJaW5kZXggPSBhaXJvaGFfcHBlX2ZvZV9nZXRfZW50cnlfaGFzaChwcGUsIGh3ZSk7CiAJaGxpc3RfZm9yX2VhY2hfZW50cnlfc2FmZShlLCBuLCAmcHBlLT5mb2VfZmxvd1tpbmRleF0sIGxpc3QpIHsKQEAgLTExNzEsNiArMTE4NSw4IEBACiAJaWYgKGUpIHsKIAkJYnJpZGdlX2RiZ19sMmhpdCsrOwogCQlhaXJvaGFfcHBlX2ZvZV9jb21taXRfc3ViZmxvd19lbnRyeShwcGUsIGUsIGhhc2gsIHJ4X3dsYW4pOworCX0gZWxzZSB7CisJCWJyaWRnZV9kYmdfbDJtaXNzKys7CiAJfQogdW5sb2NrOgogCXNwaW5fdW5sb2NrX2JoKCZwcGVfbG9jayk7CkBAIC0xNDczLDkgKzE0ODksMTAgQEAKIAogCWlmIChuZnRfYnJpZGdlX2RlYnVnKSB7CiAJCWFpcm9oYV9wcGVfZmxvd19kdW1wKHJ1bGUsIGYsIG5mdF9icmlkZ2UpOwotCQlwcl9pbmZvKCJhaXJvaGE6IGwyIGRzdD0lcE0gc3JjPSVwTSB2bGFuPSV1IGV0eXBlPTB4JXggcHBwb2U9JXUgbnZsYW49JXVcbiIsCisJCXByX2luZm8oImFpcm9oYTogbDIgZHN0PSVwTSBzcmM9JXBNIHZsYW49JXUgZXR5cGU9MHgleCBwcHBvZT0ldSBudmxhbj0ldSBvZGV2PSVzXG4iLAogCQkJZGF0YS5ldGguaF9kZXN0LCBkYXRhLmV0aC5oX3NvdXJjZSwgZGF0YS5pbmdyZXNzX3ZsYW4sCi0JCQlkYXRhLmV0eXBlLCBkYXRhLnBwcG9lLm51bSwgZGF0YS52bGFuLm51bSk7CisJCQlkYXRhLmV0eXBlLCBkYXRhLnBwcG9lLm51bSwgZGF0YS52bGFuLm51bSwKKwkJCW9kZXYgPyBvZGV2LT5uYW1lIDogIm5vbmUiKTsKIAl9CiAKIAlpZiAoIWlzX3ZhbGlkX2V0aGVyX2FkZHIoZGF0YS5ldGguaF9zb3VyY2UpIHx8CkBAIC0xNDg2LDYgKzE1MDMsMTMgQEAKIAkJCQkJICAgJmRhdGEsIGw0cHJvdG8sIGRzZmllbGQsCiAJCQkJCSAgICZlZ3Jlc3NfZGV2KTsKIAlpZiAoZXJyKSB7CisJCWJyaWRnZV9kYmdfcHJlcF9lcnIrKzsKKwkJaWYgKGJyaWRnZV9kYmdfc2FtcGxlcyA8IDgpIHsKKwkJCWJyaWRnZV9kYmdfc2FtcGxlcysrOworCQkJcHJfaW5mbygiYWlyb2hhOiBwcmVwYXJlIOWksei0pSB0eXBlPSVkIGVycj0lZCBvZGV2PSVzXG4iLAorCQkJCW9mZmxvYWRfdHlwZSwgZXJyLAorCQkJCW9kZXYgPyBvZGV2LT5uYW1lIDogIm5vbmUiKTsKKwkJfQogCQlpZiAoZXJyID09IC1FT1BOT1RTVVBQICYmIGVncmVzc19kZXYgJiYKIAkJICAgIHRlc3RfYml0KEFJUk9IQV9ERVZfRl9QT04sICZlZ3Jlc3NfZGV2LT5mbGFncykpCiAJCQlOTF9TRVRfRVJSX01TR19NT0QoZi0+Y29tbW9uLmV4dGFjaywKQEAgLTE1NjksOCArMTU5MywxNiBAQAogCW1lbWNweSgmZS0+ZGF0YSwgJmh3ZSwgc2l6ZW9mKGUtPmRhdGEpKTsKIAogCWVyciA9IGFpcm9oYV9wcGVfZm9lX2Zsb3dfY29tbWl0X2VudHJ5KGV0aC0+cHBlLCBlKTsKLQlpZiAoZXJyKQorCWlmIChlcnIpIHsKKwkJYnJpZGdlX2RiZ19zdG9yZV9lcnIrKzsKKwkJaWYgKGJyaWRnZV9kYmdfc2FtcGxlcyA8IDEyKSB7CisJCQlicmlkZ2VfZGJnX3NhbXBsZXMrKzsKKwkJCXByX2luZm8oImFpcm9oYTog5YWl6KGo5aSx6LSlIHR5cGU9JWQgZXJyPSVkXG4iLAorCQkJCW9mZmxvYWRfdHlwZSwgZXJyKTsKKwkJfQogCQlnb3RvIGZyZWVfZW50cnk7CisJfQorCWJyaWRnZV9kYmdfc3RvcmVfb2srKzsKIAogCWVyciA9IHJoYXNodGFibGVfaW5zZXJ0X2Zhc3QoJmV0aC0+Zmxvd190YWJsZSwgJmUtPm5vZGUsCiAJCQkJICAgICBhaXJvaGFfZmxvd190YWJsZV9wYXJhbXMpOwpAQCAtMTgxNywxNCArMTg0OSwyNCBAQAogCiAJYnJpZGdlX2RiZ19jaGVjaysrOwogCi0JaWYgKGhhc2ggPiBwcGVfaGFzaF9tYXNrKQorCWlmIChoYXNoID4gcHBlX2hhc2hfbWFzaykgeworCQlicmlkZ2VfZGJnX2d0X21hc2srKzsKKwkJaWYgKGJyaWRnZV9kYmdfc2FtcGxlcyA8IDQpIHsKKwkJCWJyaWRnZV9kYmdfc2FtcGxlcysrOworCQkJcHJfaW5mbygiYWlyb2hhOiBjaGVjayBoYXNoPSV1IG1hc2s9JXUgLT4g6LaF55WM5Lii5byDXG4iLAorCQkJCWhhc2gsIHBwZV9oYXNoX21hc2spOworCQl9CiAJCXJldHVybjsKKwl9CiAKIAlub3cgPSAodTE2KWppZmZpZXM7CiAJZGlmZiA9IG5vdyAtIHBwZS0+Zm9lX2NoZWNrX3RpbWVbaGFzaF07Ci0JaWYgKGRpZmYgPCBIWiAvIDEwKQorCWlmIChkaWZmIDwgSFogLyAxMCkgeworCQlicmlkZ2VfZGJnX3JhdGUrKzsKIAkJcmV0dXJuOwotCisJfQorCisJYnJpZGdlX2RiZ19wcm9jZWVkKys7CiAJcHBlLT5mb2VfY2hlY2tfdGltZVtoYXNoXSA9IG5vdzsKIAlhaXJvaGFfcHBlX2ZvZV9pbnNlcnRfZW50cnkocHBlLCBza2IsIGhhc2gsIHJ4X3dsYW4pOwogfQo=' \
-            | base64 -d > target/linux/airoha/patches-6.18/949-net-airoha-bridge-diag2.patch
-
-          # 950（v17）：把 nft bridge 规则从 L3 归类改回 L2 归类（nft_bridge_offload 开启时生效）。
-          # 默认 0 = 零行为变更，运行时 echo 1 才启用。
-          printf '%s' 'LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC0xMzkyLDYgKzEzOTIsMTggQEAKIAkJZHNmaWVsZCA9IG1hdGNoLmtleS0+dG9zOwogCX0KIAorCS8qIG5mX2Zsb3d0YWJsZSBicmlkZ2UgcnVsZXMgYXJyaXZlIHdpdGggYW4gTDMgYWRkcmVzcyB0eXBlIGFsdGhvdWdoCisJICogdGhlIGZyYW1lcyB0aGV5IGRlc2NyaWJlIGFyZSBicmlkZ2VkOiB0aGUgcnVsZSBjYXJyaWVzIG5vIGV0aGVybmV0CisJICogYWRkcmVzcyBrZXksIHRoZSBNQUMgcGFpciBpcyBwcm92aWRlZCBieSBFVEggaGVhZGVyIG1hbmdsZSBhY3Rpb25zCisJICogKHNlZSBmbG93X29mZmxvYWRfZXRoX3NyYy9kc3QoKSkgYW5kIHRoZSBMMy9MNCBrZXlzIG9ubHkgZGVzY3JpYmUKKwkgKiB0aGUgYnJpZGdlZCBwYXlsb2FkLiBDbGFzc2lmeSB0aG9zZSBydWxlcyBhcyBMMiBicmlkZ2UgZW50cmllczsKKwkgKiBvdGhlcndpc2UgdGhlIHNvZnR3YXJlIEwyIGZsb3cgdGFibGUgc3RheXMgZW1wdHkgYW5kIHRoZSBoYXJkd2FyZQorCSAqIEwyQiBlbnRyaWVzIGFyZSBuZXZlciBjb21wbGV0ZWQuCisJICovCisJaWYgKG5mdF9icmlkZ2Vfb2ZmbG9hZCAmJiBhZGRyX3R5cGUgJiYKKwkgICAgIWZsb3dfcnVsZV9tYXRjaF9rZXkocnVsZSwgRkxPV19ESVNTRUNUT1JfS0VZX0VUSF9BRERSUykpCisJCWFkZHJfdHlwZSA9IDA7CisKIAlzd2l0Y2ggKGFkZHJfdHlwZSkgewogCWNhc2UgMDoKIAkJb2ZmbG9hZF90eXBlID0gUFBFX1BLVF9UWVBFX0JSSURHRTsK' \
-            | base64 -d > target/linux/airoha/patches-6.18/950-net-airoha-nft-bridge-classify.patch
-
-          for f in target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch \
-                   target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch \
-                   target/linux/airoha/patches-6.18/943-net-airoha-napi-complete-done.patch \
-                   target/linux/airoha/patches-6.18/944-net-airoha-bridge-ingress-vlan.patch \
-                   target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch \
-                   target/linux/airoha/patches-6.18/947-net-airoha-accept-nft-bridge-ports.patch \
-                   target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch \
-                   target/linux/airoha/patches-6.18/949-net-airoha-bridge-diag2.patch \
-                   target/linux/airoha/patches-6.18/950-net-airoha-nft-bridge-classify.patch; do
-            test -s "$f" || { echo "::error::补丁缺失或为空：$f"; exit 1; }
-          done
-
-          check() {
-            f="$1"; shift
-            for k in "$@"; do
-              grep -qF "$k" "$f" || { echo "::error::$f 缺少 $k"; exit 1; }
-            done
-            echo "OK: $(basename "$f") ($# 个关键字)"
-          }
-          check target/linux/generic/pending-6.18/676-net-bridge-encap-push.patch \
-                "nf_flow_encap_push" "PPPoE" "VLAN_HLEN"
-          check target/linux/airoha/patches-6.18/942-net-airoha-allow-l2-bridge-offload.patch \
-                "FLOW_DISSECTOR_KEY_META" "data.etype = ntohs" "type == PPE_PKT_TYPE_BRIDGE && !l2->etype"
-          check target/linux/airoha/patches-6.18/943-net-airoha-napi-complete-done.patch \
-                "napi_complete_done(napi, done)"
-          check target/linux/airoha/patches-6.18/944-net-airoha-bridge-ingress-vlan.patch \
-                "bridge_tag_ingress" "FLOW_DISSECTOR_KEY_VLAN" "be16_to_cpu" "ingress_vlan" "bridge_ingress_etype" "linux/module.h"
-          check target/linux/airoha/patches-6.18/946-net-airoha-accept-nft-bridge-flows.patch \
-                "nft_bridge_offload" "nft_bridge_debug" "nft_bridge_vlan_swap" "FLOW_ACT_MANGLE_HDR_TYPE_ETH" "flow_action_for_each" "airoha_ppe_flow_dump" "ingress_vlan"
-          check target/linux/airoha/patches-6.18/947-net-airoha-accept-nft-bridge-ports.patch \
-                "FLOW_DISSECTOR_KEY_PORTS" "offload_type != PPE_PKT_TYPE_BRIDGE" "ETH header mangling is handled"
-          check target/linux/airoha/patches-6.18/948-net-airoha-bridge-diag.patch \
-                "bridge_default_vlan" "bridge_dbg_check" "bridge_dbg_l2hit" "bridge_dbg_commit" "airoha_ppe_bridge_dbg_show"
-          check target/linux/airoha/patches-6.18/949-net-airoha-bridge-diag2.patch \
-                "bridge_dbg2" "gt_mask" "l2miss" "prep_err" "store_ok" "store_err" "proceed"
-          check target/linux/airoha/patches-6.18/950-net-airoha-nft-bridge-classify.patch \
-                "nft_bridge_offload && addr_type" "Classify those rules as L2 bridge entries"
-
-      - name: Write bridge hardware diagnostics patch (951)
-        run: |
-          cd /tmp/pw
-          # 951（v18）：只加计数与限频 printk，不改任何转发路径。
-          # v17 的关键事实：12k 条桥接模板进了软件 L2 表，但 commit=0、l2hit=0，
-          # 说明 PPE 一次都没命中过 L2B 表项。这轮把「每次 check_skb 看到的硬件
-          # 表项类型」按 8 个桶计数，并给出软件 L2 表当前条目数（l2tab），
-          # 一次把「硬件到底有没有把桥接帧当 L2B 送上来」量死。
-          printf '%s' 'LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvYWlyb2hhL2Fpcm9oYV9wcGUuYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC9haXJvaGEvYWlyb2hhX3BwZS5jCkBAIC01MSw2ICs1MSw4IEBACiBzdGF0aWMgdTY0IGJyaWRnZV9kYmdfYmluZCwgYnJpZGdlX2RiZ19ub3RicmlkZ2UsIGJyaWRnZV9kYmdfbDJtaXNzOwogc3RhdGljIHU2NCBicmlkZ2VfZGJnX3ByZXBfZXJyLCBicmlkZ2VfZGJnX3N0b3JlX29rLCBicmlkZ2VfZGJnX3N0b3JlX2VycjsKIHN0YXRpYyB1NjQgYnJpZGdlX2RiZ19zYW1wbGVzOworc3RhdGljIHU2NCBicmlkZ2VfZGJnX2h3X3R5cGVbOF07CitzdGF0aWMgdTY0IGJyaWRnZV9kYmdfbDJ0YWI7CiAKIHZvaWQgYWlyb2hhX3BwZV9icmlkZ2VfZGJnX3Nob3coc3RydWN0IHNlcV9maWxlICptKQogewpAQCAtNjQsNiArNjYsMTMgQEAKIAkJICAgYnJpZGdlX2RiZ19iaW5kLCBicmlkZ2VfZGJnX25vdGJyaWRnZSwgYnJpZGdlX2RiZ19sMm1pc3MsCiAJCSAgIGJyaWRnZV9kYmdfcHJlcF9lcnIsIGJyaWRnZV9kYmdfc3RvcmVfb2ssCiAJCSAgIGJyaWRnZV9kYmdfc3RvcmVfZXJyKTsKKwlzZXFfcHJpbnRmKG0sCisJCSAgICJicmlkZ2VfZGJnMzogaHd0eXBlPSVsbHUsJWxsdSwlbGx1LCVsbHUsJWxsdSwlbGx1LCVsbHUsJWxsdSBsMnRhYj0lbGx1XG4iLAorCQkgICBicmlkZ2VfZGJnX2h3X3R5cGVbMF0sIGJyaWRnZV9kYmdfaHdfdHlwZVsxXSwKKwkJICAgYnJpZGdlX2RiZ19od190eXBlWzJdLCBicmlkZ2VfZGJnX2h3X3R5cGVbM10sCisJCSAgIGJyaWRnZV9kYmdfaHdfdHlwZVs0XSwgYnJpZGdlX2RiZ19od190eXBlWzVdLAorCQkgICBicmlkZ2VfZGJnX2h3X3R5cGVbNl0sIGJyaWRnZV9kYmdfaHdfdHlwZVs3XSwKKwkJICAgYnJpZGdlX2RiZ19sMnRhYik7CiB9CiAKIC8qIFNlcmlhbGl6ZSBhaXJvaGFfZ2RtX2RldiBmbGFncywgUURNQSBwb2ludGVyIGFuZCBQUEUgQ1BVIHBvcnQKQEAgLTEwMDksNiArMTAxOCw5IEBACiAKIAlsb2NrZGVwX2Fzc2VydF9oZWxkKCZwcGVfbG9jayk7CiAKKwlpZiAoYnJpZGdlX2RiZ19sMnRhYikKKwkJYnJpZGdlX2RiZ19sMnRhYi0tOworCiAJcmhhc2h0YWJsZV9yZW1vdmVfZmFzdCgmcHBlLT5sMl9mbG93cywgJmUtPmwyX25vZGUsCiAJCQkgICAgICAgYWlyb2hhX2wyX2Zsb3dfdGFibGVfcGFyYW1zKTsKIAlobGlzdF9mb3JfZWFjaF9lbnRyeV9zYWZlKGUsIG4sIGhlYWQsIGwyX3N1YmZsb3dfbm9kZSkKQEAgLTExNDIsNiArMTE1NCwyMiBAQAogCWlmICghaHdlKQogCQlnb3RvIHVubG9jazsKIAorCWlmIChhaXJvaGFfaXNfNzU4MShwcGUtPmV0aCkpIHsKKwkJdTMyIGh3X3R5cGUgPSBGSUVMRF9HRVQoQUlST0hBX0ZPRV9JQjFfQklORF9QQUNLRVRfVFlQRSwKKwkJCQkgICAgICAgUkVBRF9PTkNFKGh3ZS0+aWIxKSk7CisKKwkJYnJpZGdlX2RiZ19od190eXBlW2h3X3R5cGUgJiA3XSsrOworCQlpZiAoaHdfdHlwZSA9PSBQUEVfUEtUX1RZUEVfQlJJREdFICYmIG5mdF9icmlkZ2VfZGVidWcgJiYKKwkJICAgIGJyaWRnZV9kYmdfc2FtcGxlcyA8IDgpIHsKKwkJCWJyaWRnZV9kYmdfc2FtcGxlcysrOworCQkJcHJfaW5mbygiYWlyb2hhOiBodyBsMmIgaGFzaD0ldSBkc3Q9JTA4eCUwNHggc3JjPSUwOHglMDR4IHZsYW49JXUgZXR5cGU9MHgleFxuIiwKKwkJCQloYXNoLCBod2UtPmwyYi5kZXN0X21hY19oaSwKKwkJCQlod2UtPmwyYi5kZXN0X21hY19sbywgaHdlLT5sMmIuc3JjX21hY19oaSwKKwkJCQlod2UtPmwyYi5zcmNfbWFjX2xvLCBod2UtPmwyYi52bGFuMSwKKwkJCQlod2UtPmwyYi5ldHlwZSk7CisJCX0KKwl9CisKIAlzdGF0ZSA9IEZJRUxEX0dFVChBSVJPSEFfRk9FX0lCMV9CSU5EX1NUQVRFLCBod2UtPmliMSk7CiAJaWYgKHN0YXRlID09IEFJUk9IQV9GT0VfU1RBVEVfQklORCkgewogCQlicmlkZ2VfZGJnX2JpbmQrKzsKQEAgLTExODcsNiArMTIxNSwxMSBAQAogCQlhaXJvaGFfcHBlX2ZvZV9jb21taXRfc3ViZmxvd19lbnRyeShwcGUsIGUsIGhhc2gsIHJ4X3dsYW4pOwogCX0gZWxzZSB7CiAJCWJyaWRnZV9kYmdfbDJtaXNzKys7CisJCWlmIChuZnRfYnJpZGdlX2RlYnVnICYmIGJyaWRnZV9kYmdfc2FtcGxlcyA8IDEyKSB7CisJCQlicmlkZ2VfZGJnX3NhbXBsZXMrKzsKKwkJCXByX2luZm8oImFpcm9oYTogbDIgbG9va3VwIG1pc3MgZHN0PSVwTSBzcmM9JXBNXG4iLAorCQkJCWV0aF9oZHIoc2tiKS0+aF9kZXN0LCBldGhfaGRyKHNrYiktPmhfc291cmNlKTsKKwkJfQogCX0KIHVubG9jazoKIAlzcGluX3VubG9ja19iaCgmcHBlX2xvY2spOwpAQCAtMTIwMSw4ICsxMjM0LDEwIEBACiAJZS0+dHlwZSA9IEZMT1dfVFlQRV9MMjsKIAlwcmV2ID0gcmhhc2h0YWJsZV9sb29rdXBfZ2V0X2luc2VydF9mYXN0KCZwcGUtPmwyX2Zsb3dzLCAmZS0+bDJfbm9kZSwKIAkJCQkJCSBhaXJvaGFfbDJfZmxvd190YWJsZV9wYXJhbXMpOwotCWlmICghcHJldikKKwlpZiAoIXByZXYpIHsKKwkJYnJpZGdlX2RiZ19sMnRhYisrOwogCQlyZXR1cm4gMDsKKwl9CiAKIAlpZiAoSVNfRVJSKHByZXYpKQogCQlyZXR1cm4gUFRSX0VSUihwcmV2KTsK' \
-            | base64 -d > target/linux/airoha/patches-6.18/951-net-airoha-bridge-hw-diag.patch
-
-          python3 - <<'PY'
-          import base64, hashlib
-          d = open("target/linux/airoha/patches-6.18/951-net-airoha-bridge-hw-diag.patch",
-                   "rb").read()
-          assert len(d) == 2568, len(d)
-          assert hashlib.sha256(d).hexdigest() == "1c907e08328aa129d41cddcd71c3ea3cd4ddd337f9234a155f8ab30619eaaa27", "951 sha256 mismatch"
-          for k in (b"bridge_dbg_hw_type[8]", b"bridge_dbg3", b"hw l2b hash",
-                    b"l2 lookup miss", b"airoha_is_7581(ppe->eth)) {"):
-              assert k in d, k
-          print("951 ok", len(d))
-          PY
-
-      - name: Enable PPPoE bridge conntrack and flow offload in fw4
-        run: |
-          cd /tmp/pw
-          # 根因（v10 实机 + 源码复核）：
-          # 675-02 给桥接 conntrack 增加了 PPPoE / 双 VLAN 解析，但明确只在
-          # 非默认 conntrack zone 中启用；fw4 的 bridge 模板却没有设置 zone。
-          # 于是 PPPoE 帧被标成 UNTRACKED，nft_flow_offload 无法建流，PPE 收不到规则。
-          # 上游 bridge_fastpath.sh 自测同样在 prerouting(-300) 设置 zone，
-          # 并用 ct state established 后才把 TCP/UDP 流加入 flowtable。
-          # 直接修订上游 001 补丁的生成模板，让每次 firewall restart 都自动保留规则。
-          python3 - <<'PY'
-          p = "package/network/config/firewall4/patches/001-add-bridge-flowtable-support.patch"
-          src = open(p, encoding="utf-8").read()
-          old_hunk = "@@ -469,4 +469,31 @@"
-          new_hunk = "@@ -469,4 +469,36 @@"
-          old_chain = "+\tchain forward {\n"
-          new_chain = ("+\tchain prerouting {\n"
-                       "+\t\ttype filter hook prerouting priority -300; policy accept;\n"
-                       "+\t\tiifname {{ fw4.set(bridge_devices, true) }} ct zone set 23\n"
-                       "+\t}\n"
-                       "+\n"
-                       "+\tchain forward {\n")
-          # v12 实机证明：bridge family 里 meta l4proto 看不到 PPPoE 内层协议，
-          # 这条规则永远不命中，流量全走慢路径。改成纯 conntrack 判断。
-          old_flow = "+\t\tmeta l4proto { tcp, udp } flow offload @fb;"
-          new_flow = "+\t\tct state established flow add @fb;"
-          assert src.count(old_hunk) == 1, "bridge flowtable hunk header changed"
-          assert src.count(old_chain) == 1, "bridge forward chain changed"
-          assert src.count(old_flow) == 1, "bridge flow rule changed"
-          src = src.replace(old_hunk, new_hunk)
-          src = src.replace(old_chain, new_chain)
-          src = src.replace(old_flow, new_flow)
-          open(p, "w", encoding="utf-8").write(src)
-          PY
-          grep -nE "469,4|prerouting|ct zone set|ct state established flow add" \
-            package/network/config/firewall4/patches/001-add-bridge-flowtable-support.patch
-          grep -qF "iifname {{ fw4.set(bridge_devices, true) }} ct zone set 23" \
-            package/network/config/firewall4/patches/001-add-bridge-flowtable-support.patch || {
-            echo "::error::PPPoE conntrack zone 规则没有写入 fw4 模板"; exit 1;
-          }
-          grep -qF "ct state established flow add @fb;" \
-            package/network/config/firewall4/patches/001-add-bridge-flowtable-support.patch || {
-            echo "::error::bridge flow add 规则没有写入 fw4 模板"; exit 1;
-          }
-          if grep -qF "meta l4proto { tcp, udp }" \
-               package/network/config/firewall4/patches/001-add-bridge-flowtable-support.patch; then
-            echo "::error::bridge flow 规则里还残留 meta l4proto，PPPoE 帧不会命中"; exit 1;
-          fi
-          grep -n "ct state established flow add @fb" \
-            package/network/config/firewall4/patches/001-add-bridge-flowtable-support.patch
-
-      - name: Turn hardware offload back on in fw4 defaults
-        run: |
-          cd /tmp/pw
-          # ---- 出口重新压回 PPPoE / VLAN 壳（补丁见上一步的 676）----
-          # 桥的 flow offload 命中后，出口只按内层协议造以太头，PPPoE 会话（SID 非 0）
-          # 和 3130 标签被丢掉，发出去的是裸 IP，对端不回包 —— 断网就是这么来的。
-          #
-          # ---- 硬件卸载（PPE）默认开 ----
-          # fw4 只有看到 defaults 里的 flow_offloading_hw 才会给 bridge 表打 flags offload，
-          # 否则 NPU 完全不参与。驱动不接受时会自己退回软件卸载，不会断网。
-          FWCFG=package/network/config/firewall/files/firewall.config
-          sed -i '/flow_offloading_hw/d' "$FWCFG"
-          printf '\toption flow_offloading_hw 1\n' > /tmp/hw.uci
-          sed -i '/^[[:space:]]*option flow_offloading[[:space:]]/r /tmp/hw.uci' "$FWCFG"
-          rm -f /tmp/hw.uci
-          grep -n "flow_offloading" "$FWCFG"
-          grep -q "option flow_offloading_hw 1" "$FWCFG" || {
-            echo "::error::fw4 默认配置里没写进 flow_offloading_hw，硬件卸载不会被打开"; exit 1;
-          }
-
-      - name: Update and install feeds
-        run: |
-          cd /tmp/pw
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
-
-      - name: Fix LuCI page tree cache (installed app menus never show)
-        run: |
-          cd /tmp/pw
-          # 已确认的 LuCI 缺陷（immortalwrt/luci 的 ucode dispatcher）：
-          #  1. build_pagetree() 把菜单树落盘成 /tmp/luci-indexcache.<指纹>.json，
-          #     指纹只看菜单文件的 ino|mtime|size，而“某条菜单该不该显示”的
-          #     satisfied 结论（uci/fs 依赖判断）也被一起写进这份缓存，
-          #     依赖后来满足了也不会重算。
-          #  2. apply_tree_acls() 直接就地修改进程级共享的 tree，一次未登录或
-          #     权限不全的访问，会把所有带 acl 的菜单永久标成隐藏，直到重启 uhttpd。
-          # 结果：插件包在、服务在跑，左侧菜单却永远不出现，
-          #       只能 rm /tmp/luci-indexcache* + 重启 uhttpd 才恢复。
-          # 修法：不落盘缓存 + 每次请求重建一棵新树（依赖每次现算，ACL 只改本次的新对象）。
-          python3 - <<'PY'
-          p = "feeds/luci/modules/luci-base/ucode/dispatcher.uc"
-          src = open(p, encoding="utf-8").read()
-
-          old_cache = 'let indexcache = "/tmp/luci-indexcache";'
-          new_cache = "let indexcache = null;"
-          old_menu = (
-              "function menu_json(acl) {\n"
-              "\ttree ??= build_pagetree();\n"
-              "\n"
-              "\tif (acl)\n"
-              "\t\tapply_tree_acls(tree, acl);\n"
-              "\n"
-              "\treturn tree;\n"
-              "}"
-          )
-          new_menu = (
-              "function menu_json(acl) {\n"
-              "\t/* Rebuild the tree on every call: menu files and their\n"
-              "\t * dependency state change at runtime, so a cached tree\n"
-              "\t * goes stale; a fresh tree also keeps the in-place\n"
-              "\t * apply_tree_acls() call from poisoning other requests. */\n"
-              "\tlet t = build_pagetree();\n"
-              "\n"
-              "\tif (acl)\n"
-              "\t\tapply_tree_acls(t, acl);\n"
-              "\n"
-              "\treturn t;\n"
-              "}"
-          )
-
-          if new_cache in src and new_menu in src:
-              print("LuCI dispatcher 已打过补丁，跳过")
-          else:
-              assert old_cache in src, "找不到 indexcache 声明，上游可能改了"
-              assert old_menu in src, "找不到 menu_json 原文，上游可能改了"
-              src = src.replace(old_cache, new_cache, 1)
-              src = src.replace(old_menu, new_menu, 1)
-              open(p, "w", encoding="utf-8", newline="").write(src)
-              print("LuCI dispatcher 已打补丁")
-          PY
-          grep -qF 'let indexcache = null;' feeds/luci/modules/luci-base/ucode/dispatcher.uc \
-            || { echo "::error::LuCI 缓存补丁未生效"; exit 1; }
-          grep -qF 'let t = build_pagetree();' feeds/luci/modules/luci-base/ucode/dispatcher.uc \
-            || { echo "::error::LuCI menu_json 补丁未生效"; exit 1; }
-          if grep -qF 'tree ??= build_pagetree();' feeds/luci/modules/luci-base/ucode/dispatcher.uc; then
-            echo "::error::dispatcher.uc 里仍有旧的进程级缓存 menu_json"; exit 1
-          fi
-          echo "LuCI 菜单缓存补丁校验通过"
-
-
-      - name: Apply ${{ matrix.config_name }}.config with Aurora theme
-        run: |
-          cd /tmp/pw
-          cp "configs/${{ matrix.config_name }}.config" .config
-          # 源码默认选的是 Argon，这里换成 Aurora
-          sed -i 's/^CONFIG_PACKAGE_luci-theme-argon=y/# CONFIG_PACKAGE_luci-theme-argon is not set/' .config
-          grep -q "CONFIG_PACKAGE_luci-theme-aurora" .config || echo "CONFIG_PACKAGE_luci-theme-aurora=y" >> .config
-
-          # 设备列表完全沿用源码 configs/*.config，编译该目标下全部机型
-
-          # 去掉 LuCI 自带的「插件」页面（luci-mod-system 的 Plugins 菜单与视图）
-          LUCI_SYS=/tmp/pw/feeds/luci/modules/luci-mod-system
-          if [ -f "$LUCI_SYS/root/usr/share/luci/menu.d/luci-mod-system.json" ]; then
-            python3 -c "import json;p='$LUCI_SYS/root/usr/share/luci/menu.d/luci-mod-system.json';d=json.load(open(p));d.pop('admin/system/plugins',None);json.dump(d,open(p,'w'),indent=2,ensure_ascii=False)"
-            rm -f "$LUCI_SYS/htdocs/luci-static/resources/view/system/plugins.js"
-            echo "LuCI 插件页面已移除"
-          fi
-
-          # 去掉 LuCI 的「交换机 VLAN 配置」菜单（只删菜单项，保留视图文件，避免其它页面引用时加载失败）
-          LUCI_NET=/tmp/pw/feeds/luci/modules/luci-mod-network
-          if [ -f "$LUCI_NET/root/usr/share/luci/menu.d/luci-mod-network.json" ]; then
-            python3 -c "import json;p='$LUCI_NET/root/usr/share/luci/menu.d/luci-mod-network.json';d=json.load(open(p));[d.pop(k,None) for k in ('admin/network/switch','admin/network/switch-vlan')];json.dump(d,open(p,'w'),indent=2,ensure_ascii=False)"
-            echo "已移除交换机 VLAN 菜单"
-          fi
-
-          # 上游 feed 里 fkwnopd / luci-app-fkwnopd 的 Config.in 互相 select / depends，
-          # kconfig 会报 recursive dependency detected 让整个 defconfig 失败；
-          # 这两个包跟固件毫无关系，删目录后重新生成 kconfig 元数据即可
-          find /tmp/pw/feeds /tmp/pw/package/feeds -maxdepth 5 -name "*fkwnopd*" -exec rm -rf {} + 2>/dev/null || true
-          rm -rf /tmp/pw/tmp/.config-package.in /tmp/pw/tmp/.packageinfo
-
-          # ---- PPE L2B 桥接卸载试验：把 tc 下发通道编进固件 ----
-          # 驱动只认 tc-flower 下发 L2B 表项（addr_type==0 -> PPE_PKT_TYPE_BRIDGE），
-          # 固件原先既没有 tc 二进制、也没有 cls_flower，硬件桥接表项永远拿不到活。
-          # 这里只增加用户态工具和内核模块，不改任何网络/防火墙配置，刷机后行为与原固件一致。
-          # tc 三个变体共用 /sbin/tc（ALTERNATIVES），先全部关掉再逐个试，避免互相抢占
-          for key in CONFIG_PACKAGE_tc-tiny CONFIG_PACKAGE_tc-bpf CONFIG_PACKAGE_tc-full; do
-            sed -i "s|^${key}=.*|# ${key} is not set|" .config
-          done
-          # 内核侧必选：flower 分类器 + 它依赖的 sched-core（含 act_mirred / sch_ingress）
-          for key in CONFIG_PACKAGE_kmod-sched-core CONFIG_PACKAGE_kmod-sched-flower; do
-            sed -i "s|^# ${key} is not set|${key}=y|" .config
-            grep -q "^${key}=y" .config || echo "${key}=y" >> .config
-          done
-          # 用户态先只为 full，被 kconfig 丢掉再退让
-          echo "CONFIG_PACKAGE_tc-full=y" >> .config
-          make defconfig
-          echo "选中的设备："
-          grep -E "^CONFIG_TARGET_DEVICE_airoha_an758[13]_DEVICE_.*=y" .config | sed 's/=y//'
-          grep -E "^CONFIG_LUCI_LANG_zh_Hans=|^CONFIG_PACKAGE_luci-theme-" .config
-          # tc 变体可能因依赖缺失被 kconfig 丢掉：full -> bpf -> tiny 逐级退让
-          if ! grep -qE "^CONFIG_PACKAGE_tc-(full|bpf|tiny)=y" .config; then
-            for v in tc-bpf tc-tiny; do
-              echo "CONFIG_PACKAGE_${v}=y" >> .config
-              make defconfig
-              grep -qE "^CONFIG_PACKAGE_tc-(full|bpf|tiny)=y" .config && break
-            done
-          fi
-          echo "--- tc / sched 相关最终状态："
-          grep -E "^CONFIG_PACKAGE_(tc-|kmod-sched-(core|flower)|libxtables|libbpf)" .config || true
-          MISSING=""
-          for pkg in kmod-sched-core kmod-sched-flower; do
-            grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || MISSING="${MISSING} ${pkg}"
-          done
-          grep -qE "^CONFIG_PACKAGE_tc-(full|bpf|tiny)=y" .config || MISSING="${MISSING} tc"
-          if [ -n "${MISSING}" ]; then
-            echo "::error::以下必需项没能进最终 .config：${MISSING}"
-            exit 1
-          fi
-
-      - name: Download sources, compile, collect outputs, and clean all junk
-        run: |
-          cd /tmp/pw
-          make download -j8
-          find dl -size -1024c -exec rm -f {} \; || true
-          make -j$(nproc) || yes "" | make -j1 V=s
-
-          # 源码默认前缀来自 VERSION_DIST=PonWrt，产物是 ponwrt-*，这里改名成 immortalwrt-*
-          find bin/targets -type f -name "ponwrt-*" | while read -r f; do
-            dir=$(dirname "$f")
-            base=$(basename "$f")
-            new_base="${base/#ponwrt/immortalwrt}"
-            mv "$f" "$dir/$new_base"
-          done
-          # 目录里的 sha256sums 同步改文件名（文件内容没变，校验值仍然有效）
-          find bin/targets -name sha256sums -type f | while read -r s; do
-            sed -i 's/ponwrt-/immortalwrt-/g' "$s"
-          done
-
-          mkdir -p "${{ github.workspace }}/release-files/${{ matrix.config_name }}"
-          find bin/targets -type f \( -name "*.bin" -o -name "*.itb" -o -name "*.fip" -o -name "sha256sums" \) \
-            -exec cp {} "${{ github.workspace }}/release-files/${{ matrix.config_name }}/" \;
-
-          # ---- 产物完整性硬校验：少一个都算这次编译失败，不允许发一个残包 ----
-          OUT="${{ github.workspace }}/release-files/${{ matrix.config_name }}"
-          N_ITB=$(find "$OUT" -name "*sysupgrade*.itb" | wc -l)
-          N_REC=$(find "$OUT" -name "*recovery*.itb" | wc -l)
-          N_SUM=$(find "$OUT" -name "sha256sums" | wc -l)
-          echo "sysupgrade.itb=$N_ITB recovery.itb=$N_REC sha256sums=$N_SUM"
-          if [ "$N_ITB" -lt 1 ] || [ "$N_REC" -lt 1 ] || [ "$N_SUM" -lt 1 ]; then
-            echo "::error::产物不全：sysupgrade/recovery/sha256sums 至少各一个"
-            ls -la "$OUT"
-            exit 1
-          fi
-          # md 机型的救砖文件必须产出（本目标包含 xg-040g-md）
-          if grep -q "nokia_xg-040g-md" .config; then
-            N_PRE=$(find "$OUT" -name "*preloader*.bin" | wc -l)
-            N_FIP=$(find "$OUT" -name "*bl31-uboot*.fip" | wc -l)
-            echo "preloader.bin=$N_PRE bl31-uboot.fip=$N_FIP"
-            if [ "$N_PRE" -lt 1 ] || [ "$N_FIP" -lt 1 ]; then
-              echo "::error::md 的 preloader/bl31 没编出来"
-              ls -la "$OUT"
-              exit 1
-            fi
-          fi
-          # 逐个校验 sha256，防止上传的是半截文件。
-          # 注意：sha256sums 里还列着 config.buildinfo / feeds.buildinfo /
-          # *.manifest / profiles.json / version.buildinfo，这些不随固件发布，
-          # 直接 sha256sum -c 整份清单会因“找不到文件”返回 1。只校验实际要发布的那几个。
-          SUM=$(find "$OUT" -name sha256sums | head -n1)
-          VERIFIED=0
-          while IFS= read -r line; do
-            f=$(printf '%s\n' "$line" | sed 's/.*[ *]//')
-            [ -f "$OUT/$f" ] || continue
-            ( cd "$OUT" && printf '%s\n' "$line" | sha256sum -c - ) || {
-              echo "::error::校验失败：$f"; exit 1;
-            }
-            VERIFIED=$((VERIFIED+1))
-          done < "$SUM"
-          echo "已校验文件数：$VERIFIED"
-          if [ "$VERIFIED" -lt 3 ]; then
-            echo "::error::校验覆盖的文件太少（$VERIFIED），产物可能不完整"
-            exit 1
-          fi
-
-          # 只清本次编译产生的中间产物
-          rm -rf build_dir/ staging_dir/ logs/ bin/ dl/ tmp/ .config.old 2>/dev/null || true
-          rm -rf /tmp/pw /var/tmp/*
-          ls -la "${{ github.workspace }}/release-files/${{ matrix.config_name }}"
-          df -h
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: ponwrt-${{ matrix.config_name }}
-          path: release-files/${{ matrix.config_name }}/*
-          if-no-files-found: error
+          fetch-depth: 0
+      - name: Build ${{ matrix.cfg }}
+        env:
+          CFG: ${{ matrix.cfg }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import base64, gzip, hashlib, io, os, subprocess, sys, yaml
 
+          CFG = os.environ["CFG"]
+          WS = os.environ["GITHUB_WORKSPACE"]
+          PIN = "0f1af45724233927e8f71b9e97d9f38851d8c084"
+          P = [
+              ("952-net-airoha-bridge-zero-vlan.patch", "952.b64.txt", False,
+               "01e3c099f8a2c89188e9a869c0ab92fe440ffab090157a9173f6d075247392c5"),
+              ("953-net-airoha-nft-vlan-host-order.patch", "953.b64.txt", True,
+               "d1eec287569b8456eb2b2e82f0ba9cd1d5d69f8a9b574925403c2c3181a64480"),
+              ("954-net-airoha-bridge-lan-no-tag.patch", "954.b64.txt", True,
+               "8d964675c68406930d478acdc88400539327f9191d30dd907d8f397f2f0ad1c9"),
+          ]
+          SUBS = {
+              "matrix.config_name": CFG,
+              "github.workspace": WS,
+              "github.repository": os.environ.get("GITHUB_REPOSITORY", ""),
+              "github.run_number": os.environ.get("GITHUB_RUN_NUMBER", ""),
+              "github.token": os.environ.get("GH_TOKEN", ""),
+          }
+
+
+          def load(fn, gz, sha):
+              raw = subprocess.check_output(["git", "show", "%s:patches/%s" % (PIN, fn)], cwd=WS)
+              raw = base64.b64decode(raw.strip())
+              if gz:
+                  raw = gzip.decompress(raw)
+              assert hashlib.sha256(raw).hexdigest() == sha, fn + " corrupted"
+              print("%s ok: %d bytes" % (fn, len(raw)), flush=True)
+              return raw
+
+
+          PAY = [load(fn, gz, sha) for _, fn, gz, sha in P]
+
+          STEPS_REF = "62d580b1ad83a0cf6c1ce22a6c937e9e0186823e"
+          raw_wf = subprocess.check_output(
+              ["git", "show", "%s:.github/workflows/build.yml" % STEPS_REF], cwd=WS).decode("utf-8")
+          wf = yaml.safe_load(raw_wf)
+          steps = wf["jobs"]["build"]["steps"]
+          print("steps from pinned build.yml: %d" % len(steps), flush=True)
+
+          for i, s in enumerate(steps):
+              if i in (0, len(steps) - 1) or "run" not in s:
+                  print("-- skip step %d" % i, flush=True)
+                  continue
+              txt = s["run"]
+              for k, v in SUBS.items():
+                  txt = txt.replace("$" + "{{ " + k + " }}", v)
+              if "$ {{" in txt:
+                  print("!! unrendered expression in step %d" % i, flush=True)
+                  sys.exit(1)
+              env = dict(os.environ)
+              env.update({k: str(v) for k, v in (s.get("env") or {}).items()})
+              p = "/tmp/step%02d.sh" % i
+              io.open(p, "w").write(txt)
+              print("== step %d: %s" % (i, (s.get("name") or "")[:60]), flush=True)
+              if os.environ.get("DRY"):
+                  continue
+              rc = subprocess.call(["bash", "-eo", "pipefail", p], cwd=WS, env=env)
+              if rc:
+                  print("step %d FAILED rc=%d" % (i, rc), flush=True)
+                  sys.exit(rc)
+              if i == 7:
+                  d = "/tmp/pw/target/linux/airoha/patches-6.18"
+                  os.makedirs(d, exist_ok=True)
+                  for (name, _, _, _), raw in zip(P, PAY):
+                      io.open(os.path.join(d, name), "wb").write(raw)
+                      print("dropped " + name, flush=True)
+          print("ALL STEPS OK", flush=True)
+          PY
+      - name: Verify build outputs
+        run: |
+          ls -la release-files/${{ matrix.cfg }}/
+          n=$(find release-files/${{ matrix.cfg }} -name "*sysupgrade*.itb" | wc -l)
+          echo "sysupgrade.itb=$n"
+          [ "$n" -ge 1 ] || { echo "::error::missing sysupgrade itb"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fw-${{ matrix.cfg }}
+          path: release-files/${{ matrix.cfg }}/*
+          if-no-files-found: error
   release:
-    needs: [check-upstream, build]
-    if: ${{ !cancelled() && needs.check-upstream.outputs.should_build == 'true' && needs.build.result == 'success' }}
+    needs: build
     runs-on: ubuntu-24.04
     steps:
-      - name: Download all firmware artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: all-artifacts
-
-      - name: Collect release files without config prefix
+          path: rel
+          merge-multiple: true
+      - name: Check every target produced firmware
         run: |
-          mkdir -p final-release
-          for dir in all-artifacts/ponwrt-*; do
-            [ -d "$dir" ] || continue
-            cfg=$(basename "$dir" | sed 's/^ponwrt-//')
-            for f in "$dir"/*; do
-              [ -f "$f" ] || continue
-              base=$(basename "$f")
-              if [ "$base" = "sha256sums" ]; then
-                cp "$f" "final-release/${cfg}-sha256sums"
-              else
-                cp "$f" "final-release/$base"
-              fi
-            done
+          for c in an7581 an7583; do
+            find rel -name "*${c}*sysupgrade*.itb" | grep -q . || { echo "::error::$c missing"; exit 1; }
           done
-          ls -la final-release
-          # 两个目标都要有 sysupgrade 固件才发布；缺一个就整体失败，不发半份 Release
-          for cfg in $(echo '${{ needs.check-upstream.outputs.configs }}' | jq -r '.[]'); do
-            n=$(find final-release -name "*${cfg}*sysupgrade*.itb" | wc -l)
-            if [ "$n" -lt 1 ]; then
-              echo "::error::${cfg} 缺少 sysupgrade 固件，拒绝发布不完整 Release"
-              exit 1
-            fi
-          done
-
-      - name: Release all hardware firmware
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ponwrt-offload-v${{ github.run_number }}
-          name: PonWrt All Hardware (flow-offload fix) #${{ github.run_number }}
+          tag_name: ponwrt-final-v${{ github.run_number }}
+          name: PonWrt final (L2B bridge HW offload) #${{ github.run_number }}
           body: |
-            Automated build for pbs05/ponwrt
-            upstream_sha: ${{ needs.check-upstream.outputs.upstream_sha }}
-          files: final-release/*
-          fail-on-unmatched-files: true
-
-      - name: Clean release staging directories
-        if: always()
-        run: |
-          rm -rf all-artifacts final-release || true
-          df -h
+            Final, reproducible build.
+            Patch chain: 947-951 come from the build recipe in pinned commit 62d580b1, 952/953/954 decoded from pinned commit 0f1af457, all sha256-verified.
+            Runtime (persisted in /etc/rc.local on the device): bridge_tag_ingress=0, bridge_lan_no_tag=0, nft_bridge_offload=1, bridge_ingress_etype=34916.
+          files: rel/*
+          fail_on_unmatched_files: true
