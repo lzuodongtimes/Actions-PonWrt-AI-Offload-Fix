@@ -1,3 +1,4 @@
+# trigger: rebuild final firmware after repo cleanup
 name: PonWrt final (L2B bridge HW offload, mode B)
 on:
   workflow_dispatch: {}
