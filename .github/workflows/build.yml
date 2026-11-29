@@ -94,6 +94,28 @@ jobs:
                   for (name, _, _, _), raw in zip(P, PAY):
                       io.open(os.path.join(d, name), "wb").write(raw)
                       print("dropped " + name, flush=True)
+              # v24：001 补丁让桥接端口进向包统一进 conntrack zone 23，但 wireguard 包不是
+              # 从桥接端口进的，conntrack 落在 zone 0；回程包经桥接端口被改成 23 后反查不到
+              # NAT 映射，内核就给 WG 侧回 RST（表现为隧道侧打不开 192.168.5.x 后台）。
+              # 因此在同一个 bridge_devices 条件块里，给 wireguard 入口也设 zone 23，两边对称。
+              if "Enable PPPoE bridge conntrack" in (s.get("name") or ""):
+                  p1 = "/tmp/pw/package/network/config/firewall4/patches/001-add-bridge-flowtable-support.patch"
+                  src = io.open(p1, encoding="utf-8").read()
+                  tail = "+\t\tct state established flow add @fb;\n+\t}\n+}\n+{% endif %}\n"
+                  wg = ("+\n"
+                        "+table inet fw4 {\n"
+                        "+\tchain ct_zone_wg {\n"
+                        "+\t\ttype filter hook prerouting priority -300; policy accept;\n"
+                        "+\t\tmeta iifkind \"wireguard\" ct zone set 23\n"
+                        "+\t}\n"
+                        "+}\n")
+                  assert src.count(tail) == 1, "001 bridge tail changed"
+                  assert src.count("@@ -469,4 +469,36 @@") == 1, "001 hunk header changed"
+                  src = src.replace(tail, tail[:-len("+{% endif %}\n")] + wg + "+{% endif %}\n", 1)
+                  src = src.replace("@@ -469,4 +469,36 @@", "@@ -469,4 +469,43 @@", 1)
+                  io.open(p1, "w", encoding="utf-8").write(src)
+                  assert "chain ct_zone_wg" in src and "+469,43" in src
+                  print("001 patched: wireguard joins bridge ct zone 23", flush=True)
           print("ALL STEPS OK", flush=True)
           PY
       - name: Verify build outputs
@@ -127,6 +149,7 @@ jobs:
           body: |
             Final, reproducible build.
             Patch chain: 947-951 come from the build recipe in pinned commit 62d580b1, 952/953/954 decoded from pinned commit 0f1af457, all sha256-verified.
+            Wireguard fix: build.yml 在 001 补丁的同一个 bridge_devices 条件块内，给 wireguard 入口一并设 conntrack zone 23。
             Runtime (persisted in /etc/rc.local on the device): bridge_tag_ingress=0, bridge_lan_no_tag=0, nft_bridge_offload=1, bridge_ingress_etype=34916.
           files: rel/*
-          fail_on_unmatched_files: true
+          fail-on-unmatched-files: true
