@@ -71,7 +71,7 @@ jobs:
                   continue
               txt = s["run"]
               for k, v in SUBS.items():
-                  txt = txt.replace("${{ " + k + " }}", v)
+                  txt = txt.replace("$" + "{{ " + k + " }}", v)
               if "$ {{" in txt:
                   print("!! unrendered expression in step %d" % i, flush=True)
                   sys.exit(1)
@@ -127,4 +127,4 @@ jobs:
             Patch chain: 947-951 written inline by build.yml, 952/953/954 decoded from pinned commit 0f1af457 with sha256 verification.
             Runtime (persisted in /etc/rc.local on the device): bridge_tag_ingress=0, bridge_lan_no_tag=0, nft_bridge_offload=1, bridge_ingress_etype=34916.
           files: rel/*
-          fail-on-unmatched-files: true
+          fail_on_unmatched_files: true
