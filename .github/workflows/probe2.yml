@@ -1,0 +1,43 @@
+name: probe2 (one-shot)
+on:
+  push:
+    paths:
+      - '.github/workflows/probe2.yml'
+permissions:
+  contents: write
+  actions: write
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge against a scratch copy and record diagnostics
+        run: |
+          {
+            echo "== git"; git log --oneline -2
+            echo "== whoami"; git config --get user.name; git remote -v | head -2
+            echo "== protect"; git log -1 --format=%H
+            echo "== extract"
+            python3 - <<'X'
+          import io, os, shutil
+          os.makedirs('/tmp/work/.github/workflows', exist_ok=True)
+          shutil.copy('.github/workflows/build.yml', '/tmp/work/.github/workflows/build.yml')
+          s = io.open('.github/workflows/tmp-merge.yml', encoding='utf-8').read()
+          b = s.split("<<'PYX'", 1)[1].split("          PYX", 1)[0]
+          lines = [l[10:] if l.startswith('          ') else l for l in b.split('\n')]
+          io.open('/tmp/merge.py', 'w', encoding='utf-8').write('\n'.join(lines))
+          print('extracted', len(lines), 'lines')
+          X
+            echo "== run merge"
+            GITHUB_WORKSPACE=/tmp/work python3 /tmp/merge.py 2>&1 | tail -30
+            echo "== repo status"; git status --short
+          } > PROBE2.txt 2>&1
+      - name: Push notes only
+        run: |
+          git config user.name offload-bot
+          git config user.email offload-bot@users.noreply.github.com
+          git add PROBE2.txt
+          git commit -m "probe2: notes" || true
+          git push origin HEAD:main
