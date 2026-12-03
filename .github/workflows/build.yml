@@ -94,6 +94,28 @@ jobs:
                   for (name, _, _, _), raw in zip(P, PAY):
                       io.open(os.path.join(d, name), "wb").write(raw)
                       print("dropped " + name, flush=True)
+                  bf = "/tmp/pw/package/base-files/files"
+                  os.makedirs(bf + "/etc/uci-defaults", exist_ok=True)
+                  ppe = bf + "/etc/uci-defaults/99-airoha-ppe"
+                  io.open(ppe, "w", encoding="utf-8").write(
+                      "#!/bin/sh\n"
+                      "P=/sys/module/airoha_eth/parameters\n"
+                      '[ -d "$P" ] || exit 0\n'
+                      "echo 1 > $P/nft_bridge_offload\n"
+                      "echo 0 > $P/bridge_tag_ingress\n"
+                      "echo 0 > $P/bridge_lan_no_tag\n"
+                      "echo 34916 > $P/bridge_ingress_etype\n"
+                      "logger -t airoha-ppe \"bridge offload params applied\"\n"
+                      "exit 0\n")
+                  os.chmod(ppe, 0o755)
+                  os.makedirs(bf + "/etc/sysctl.d", exist_ok=True)
+                  sysctl = bf + "/etc/sysctl.d/10-airoha-concurrency.conf"
+                  io.open(sysctl, "w", encoding="utf-8").write(
+                      "net.netfilter.nf_conntrack_max=65536\n"
+                      "net.netfilter.nf_conntrack_udp_timeout=180\n"
+                      "net.core.netdev_max_backlog=8192\n")
+                  assert "nft_bridge_offload" in io.open(ppe, encoding="utf-8").read()
+                  print("baked: 99-airoha-ppe + 10-airoha-concurrency.conf", flush=True)
               # v24：001 补丁让桥接端口进向包统一进 conntrack zone 23，但 wireguard 包不是
               # 从桥接端口进的，conntrack 落在 zone 0；回程包经桥接端口被改成 23 后反查不到
               # NAT 映射，内核就给 WG 侧回 RST（表现为隧道侧打不开 192.168.5.x 后台）。
@@ -150,6 +172,9 @@ jobs:
             Final, reproducible build.
             Patch chain: 947-951 come from the build recipe in pinned commit 62d580b1, 952/953/954 decoded from pinned commit 0f1af457, all sha256-verified.
             Wireguard fix: build.yml 在 001 补丁的同一个 bridge_devices 条件块内，给 wireguard 入口一并设 conntrack zone 23。
-            Runtime (persisted in /etc/rc.local on the device): bridge_tag_ingress=0, bridge_lan_no_tag=0, nft_bridge_offload=1, bridge_ingress_etype=34916.
+            Runtime defaults burned into rootfs: /etc/uci-defaults/99-airoha-ppe sets
+            bridge_tag_ingress=0, bridge_lan_no_tag=0, nft_bridge_offload=1, bridge_ingress_etype=34916 on first boot
+            (survives sysupgrade -n); /etc/sysctl.d/10-airoha-concurrency.conf sets
+            nf_conntrack_max=65536, nf_conntrack_udp_timeout=180, netdev_max_backlog=8192.
           files: rel/*
           fail-on-unmatched-files: true
